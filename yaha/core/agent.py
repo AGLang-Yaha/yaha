@@ -30,6 +30,9 @@ from collections import namedtuple
 # operator steer carried by /resume (None when the operator resumed bare).
 VenueResult = namedtuple('VenueResult', 'status arg text')
 
+# Sentinel returned by wait_tool(): the ReAct loop turns it into a WAIT status.
+_WAIT_SENTINEL = object()
+
 # Strict emergency watermark for context compression: at or above this occupancy the
 # mid-loop safety net compresses REGARDLESS of the stage's Snap policy.
 #
@@ -510,6 +513,7 @@ class Agent:
             "web_fetch_tool": web_fetch_tool,
             "load_skill": lambda name: load_skill(name, session=self.session),
             "load_class": lambda path: self.load_class_tool(path),
+            "wait_tool": lambda event, timeout=None: self.wait_tool(event, timeout=timeout),
             "yaha_spawn_agent": lambda **kwargs: self.yaha_spawn_agent(**kwargs),
             "google_search_tool": lambda **kwargs: self.google_search_tool(**kwargs),
             "tavily_search_tool": lambda query, max_results=5: tavily_search_tool(query, max_results=max_results),
@@ -619,6 +623,26 @@ class Agent:
 
         # Inject Tool Schemas
         available_tools = [s for s in self.tool_schemas if s["name"] in self.config.toolset]
+        if ('wait_tool' in (self.config.toolset or [])
+                and 'wait_tool' not in [t['name'] for t in available_tools]):
+            available_tools.append({
+                "name": "wait_tool",
+                "description": ("Wait for a named multi-agent event, optionally "
+                                "with a timeout. Returns 'event <name> fired' "
+                                "or 'timeout after N s'. In a single-agent run "
+                                "the event is inactive and an error is "
+                                "returned at once."),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "event": {"type": "string",
+                                  "description": "Event name to wait for."},
+                        "timeout": {"type": "number",
+                                    "description": "Optional seconds to wait."},
+                    },
+                    "required": ["event"],
+                },
+            })
         # `load_class` may postdate a workspace's tool-schema.md. A class that
         # grants it in its Toolset still gets a built-in schema, so the tool is
         # reachable without regenerating the workspace file.
@@ -1133,6 +1157,33 @@ class Agent:
                 except Exception:
                     pass
             self._set_event(name)
+
+    def wait_tool(self, event, timeout=None):
+        """Park until `event` fires or `timeout` seconds elapse (model tool).
+
+        Never blocks the scheduler: the ReAct loop returns a WAIT status and the
+        stage driver parks this agent, so peers keep running. In a single-agent
+        run nobody can signal the event, so it returns immediately with the
+        "Inactivable event" error instead of sleeping.
+        """
+        name = str(event or '').strip()
+        if not name:
+            return 'Error: wait_tool requires an event name.'
+        if self.runtime is None:
+            return ("Error: Inactivable event '%s': no multi-agency runtime, "
+                    "so no agent can signal it." % name)
+        seconds = None
+        if timeout is not None:
+            try:
+                seconds = float(timeout)
+            except (TypeError, ValueError):
+                return 'Error: wait_tool timeout must be a number of seconds.'
+            if seconds < 0:
+                return 'Error: wait_tool timeout must not be negative.'
+            if seconds == 0:
+                seconds = None
+        self._pending_wait = {'event': name, 'timeout': seconds}
+        return _WAIT_SENTINEL
 
     def load_class_tool(self, path):
         """Load an extra Agent Class markdown into the SHARED class map.
@@ -2119,7 +2170,41 @@ class Agent:
                 self.logger.log_turn(turn, self.history) # Log user prompt immediately
 
                 # _run_react_loop returns (final_response, status, next_turn)
-                final_response, status, turn = self._run_react_loop(turn, stage, prompt)
+                while True:
+                    final_response, status, turn = self._run_react_loop(turn, stage, prompt)
+                    if not str(status).startswith('WAIT:'):
+                        break
+                    tail = str(status)[len('WAIT:'):]
+                    wait_event, _sep, timeout_text = tail.rpartition(':')
+                    try:
+                        wait_seconds = float(timeout_text) if timeout_text else None
+                    except ValueError:
+                        # Fail-soft, but make a malformed tail visible.
+                        wait_seconds = None
+                        try:
+                            self.logger.log_error(
+                                'wait-tool',
+                                'malformed WAIT status tail: %r' % tail)
+                        except Exception:
+                            pass
+                    if wait_seconds:
+                        yield ('wait', wait_event, wait_seconds)
+                    else:
+                        yield ('wait', wait_event)
+                    handle = getattr(self, '_runtime_handle', None)
+                    reason = getattr(handle, 'wait_result', None) if handle is not None else None
+                    if reason == 'timeout':
+                        wait_text = ('TOOL RESULT (wait_tool):' + chr(10) + chr(10)
+                                     + '- **Status**: TIMEOUT' + chr(10)
+                                     + '- **Detail**: timed out after %ss waiting for event %r.'
+                                     % (wait_seconds, wait_event))
+                    else:
+                        wait_text = ('TOOL RESULT (wait_tool):' + chr(10) + chr(10)
+                                     + '- **Status**: SUCCESS' + chr(10)
+                                     + '- **Detail**: event %r fired.' % wait_event)
+                    self.history.append({'role': 'user', 'content': wait_text})
+                    self.logger.log_turn(turn, self.history)
+
 
                 # Stage-boundary interrupt poll: drain a pending Esc before the
                 # status routing, so it is serviced against THIS stage's context
@@ -3811,6 +3896,11 @@ class Agent:
                     exits_stage=True)
                 if hook_failure is not None:
                     return self._hook_stage_failure(stage, hook_failure, turn, fail_target)
+                if tool_result is _WAIT_SENTINEL:
+                    request = getattr(self, '_pending_wait', None) or {}
+                    self._pending_wait = None
+                    return '', 'WAIT:%s:%s' % (request.get('event', ''),
+                                                  request.get('timeout') or ''), turn
 
                 if hook_ran:
                     tools_called.add(tool_name)
@@ -3894,6 +3984,11 @@ class Agent:
                         exits_stage=True)
                     if hook_failure is not None:
                         return self._hook_stage_failure(stage, hook_failure, turn, fail_target)
+                    if tool_result is _WAIT_SENTINEL:
+                        request = getattr(self, '_pending_wait', None) or {}
+                        self._pending_wait = None
+                        return '', 'WAIT:%s:%s' % (request.get('event', ''),
+                                                      request.get('timeout') or ''), turn
 
                     # An UNBOUND placeholder can never be satisfied, so it is a
                     # STAGE FAILURE (routed through the stage's Fail Target), not
@@ -3979,6 +4074,11 @@ class Agent:
                         exits_stage=False)
                     if hook_failure is not None:
                         return self._hook_stage_failure(stage, hook_failure, turn, fail_target)
+                    if tool_result is _WAIT_SENTINEL:
+                        request = getattr(self, '_pending_wait', None) or {}
+                        self._pending_wait = None
+                        return "", "WAIT:%s:%s" % (request.get('event', ''),
+                                                   request.get('timeout') or ''), turn
 
                     if hook_ran:
                         tools_called.add(tool_name)

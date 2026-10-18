@@ -677,3 +677,17 @@ them. Inside that pager `n`/`p` move by page, `d <line>` shows a line in full,
 `l` returns to the listing, and `f`/`b` walk ACROSS the log files in
 chronological order - so the pre-snap context stays reachable after a
 compression.
+
+
+Waiting mid-stage: `wait_tool`
+------------------------------
+
+`wait_tool(event, timeout)` parks the agent until another agent signals the
+named event, or until `timeout` seconds pass. It is cooperative (peers keep
+running) and returns text - `event '<name>' fired` or `timeout after N s`. The
+tool must be listed in the class's **Toolset**. In a single-agent run nobody can
+signal the event, so it returns immediately with
+`Error: Inactivable event '<name>'` instead of sleeping. A colon inside an event
+name (an endpoint URL, for example) is safe: the status is parsed from the LAST
+colon. `timeout` 0 or omitted means no timeout, and an untimed wait keeps the
+normal multi-agency deadlock semantics.
