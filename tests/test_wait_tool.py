@@ -2,12 +2,15 @@
 # SPDX-FileCopyrightText: 2026 TAN Kun
 
 """`wait_tool`: cooperative event wait with a timeout."""
+import json
 import time
 import types
 import unittest
 from pathlib import Path
 
-from yaha.core.agent import Agent, _WAIT_SENTINEL
+from yaha.core import agent as agent_module
+from yaha.core.agent import (Agent, WAIT_TOOL_DESCRIPTION, _WAIT_SENTINEL,
+                             _wait_result_text)
 from yaha.core.runtime import AgentHandle, AgentRuntime, READY, WAITING
 
 
@@ -86,10 +89,6 @@ class RuntimeTimedWaitTests(unittest.TestCase):
         self.assertIsNone(runtime._next_wait_deadline())
 
 
-if __name__ == '__main__':
-    unittest.main()
-
-
 class SentinelBranchCoverageTests(unittest.TestCase):
     """Pin the branch that regressed twice: EVERY tool-result site must convert
     the sentinel, otherwise a normal wait_tool call reaches the formatter as an
@@ -160,3 +159,54 @@ class LatchedPulseTests(unittest.TestCase):
 
         self.assertEqual(handle.status, READY)
         self.assertEqual(handle.wait_result, 'event')
+
+class WaitTextTests(unittest.TestCase):
+    """Issue #5: one wording, one header, and no stale pending wait."""
+
+    def test_latched_hit_returns_a_body_not_a_wrapped_result(self):
+        runtime = AgentRuntime()
+        runtime.set_event('go')
+        agent = _bare_agent(runtime=runtime)
+
+        result = agent.wait_tool('go', timeout=5)
+
+        self.assertEqual(result, "event 'go' fired (already latched).")
+        self.assertFalse(result.startswith('TOOL RESULT ('),
+                         'the normal tool-result wrapper adds the header itself')
+
+    def test_success_text_is_structured(self):
+        text = _wait_result_text('go')
+        self.assertTrue(text.startswith('TOOL RESULT (wait_tool):'))
+        self.assertIn('- **Status**: SUCCESS', text)
+        self.assertIn("- **Detail**: event 'go' fired.", text)
+
+    def test_timeout_text_is_structured(self):
+        text = _wait_result_text('go', 0.5, timed_out=True)
+        self.assertTrue(text.startswith('TOOL RESULT (wait_tool):'))
+        self.assertIn('- **Status**: TIMEOUT', text)
+        self.assertIn("timed out after 0.5s waiting for event 'go'.", text)
+
+    def test_tool_schema_copies_agree(self):
+        schema_path = (Path(agent_module.__file__).resolve().parent.parent
+                       / 'templates' / 'tool-schema.md')
+        raw = schema_path.read_text(encoding='utf-8')
+        body = raw.split('```json', 1)[1].split('```', 1)[0]
+        tools = json.loads(body)
+        published = [t for t in tools if t['name'] == 'wait_tool']
+        self.assertEqual(len(published), 1, 'one wait_tool entry in the template')
+        self.assertEqual(published[0]['description'], WAIT_TOOL_DESCRIPTION)
+
+    def test_every_hook_failure_return_clears_the_pending_wait(self):
+        source = Path(agent_module.__file__).read_text(encoding='utf-8')
+        lines = source.splitlines()
+        sites = [i for i, line in enumerate(lines)
+                 if 'return self._hook_stage_failure(' in line]
+        self.assertEqual(len(sites), 3, 'expected three hook-failure returns')
+        for site in sites:
+            self.assertEqual(lines[site - 1].strip(), 'self._pending_wait = None',
+                             'hook-failure return at line %d keeps a stale '
+                             'pending wait' % (site + 1))
+
+
+if __name__ == '__main__':
+    unittest.main()

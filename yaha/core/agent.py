@@ -119,6 +119,26 @@ _OBSERVATION_FIELD_RES = (
 # that _truncate_old_tool_results produces; either counts as a real observation.
 _TOOL_RESULT_PREFIXES = ('TOOL RESULT (', 'COMPRESSED TOOL RESULT (')
 
+WAIT_TOOL_DESCRIPTION = (
+    "Wait for a named multi-agent event, optionally with a timeout. Returns a "
+    "structured tool result whose Status is SUCCESS when the event fires or was "
+    "already latched, and TIMEOUT when the timeout elapses; the detail names the "
+    "event (and the seconds waited, on timeout). In a single-agent run the event "
+    "is inactive and an error is returned at once.")
+
+
+def _wait_result_text(event, seconds=None, timed_out=False):
+    """Format the structured tool result appended after a parked wait."""
+    if timed_out:
+        return ('TOOL RESULT (wait_tool):' + chr(10) + chr(10)
+                + '- **Status**: TIMEOUT' + chr(10)
+                + '- **Detail**: timed out after %ss waiting for event %r.'
+                % (seconds, event))
+    return ('TOOL RESULT (wait_tool):' + chr(10) + chr(10)
+            + '- **Status**: SUCCESS' + chr(10)
+            + '- **Detail**: event %r fired.' % event)
+
+
 _FABRICATED_OBSERVATION_ERROR = (
     'Malformed response: the reply writes the framework observation envelope '
     '(a fabricated tool result). Only the framework reports tool output - make '
@@ -627,11 +647,7 @@ class Agent:
                 and 'wait_tool' not in [t['name'] for t in available_tools]):
             available_tools.append({
                 "name": "wait_tool",
-                "description": ("Wait for a named multi-agent event, optionally "
-                                "with a timeout. Returns 'event <name> fired' "
-                                "or 'timeout after N s'. In a single-agent run "
-                                "the event is inactive and an error is "
-                                "returned at once."),
+                "description": WAIT_TOOL_DESCRIPTION,
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -1164,8 +1180,19 @@ class Agent:
         Never blocks the scheduler: the ReAct loop returns a WAIT status and the
         stage driver parks this agent, so peers keep running. In a single-agent
         run nobody can signal the event, so it returns immediately with the
-        "Inactivable event" error instead of sleeping.
+        "Inactivable event" error instead of sleeping. A detached
+        compression handler cannot park at all, so there the call is
+        refused outright.
         """
+        if getattr(self, '_compressing', False):
+            # A Snap/L2 handler runs detached from every peer stage: nothing
+            # could ever service this wait, and the handler sites treat any
+            # non-DONE status as a failed digest - which would silently skip
+            # the compression.
+            self._pending_wait = None
+            return ('Error: wait_tool is unavailable inside a detached '
+                    'compression handler; compression handlers cannot park. '
+                    'Finish the digest.')
         name = str(event or '').strip()
         if not name:
             return 'Error: wait_tool requires an event name.'
@@ -1179,9 +1206,7 @@ class Agent:
         if consumer is not None:
             try:
                 if consumer(name):
-                    return ('TOOL RESULT (wait_tool):' + chr(10) + chr(10)
-                            + '- **Status**: SUCCESS' + chr(10)
-                            + '- **Detail**: event %r fired (already latched).' % name)
+                    return 'event %r fired (already latched).' % name
             except Exception:
                 pass
         seconds = None
@@ -2206,14 +2231,10 @@ class Agent:
                     handle = getattr(self, '_runtime_handle', None)
                     reason = getattr(handle, 'wait_result', None) if handle is not None else None
                     if reason == 'timeout':
-                        wait_text = ('TOOL RESULT (wait_tool):' + chr(10) + chr(10)
-                                     + '- **Status**: TIMEOUT' + chr(10)
-                                     + '- **Detail**: timed out after %ss waiting for event %r.'
-                                     % (wait_seconds, wait_event))
+                        wait_text = _wait_result_text(
+                            wait_event, wait_seconds, timed_out=True)
                     else:
-                        wait_text = ('TOOL RESULT (wait_tool):' + chr(10) + chr(10)
-                                     + '- **Status**: SUCCESS' + chr(10)
-                                     + '- **Detail**: event %r fired.' % wait_event)
+                        wait_text = _wait_result_text(wait_event)
                     self.history.append({'role': 'user', 'content': wait_text})
                     self.logger.log_turn(turn, self.history)
 
@@ -3598,6 +3619,35 @@ class Agent:
         # Match the loop-top interrupt path, which does not advance the turn.
         return (f"Interrupt: {label} requested.", deferred, turn)
 
+    def _remember_stage_progress(self, stage_name, turn, tools_called,
+                                 stage_turn, claim_bounces):
+        """Snapshot the per-stage loop state so a wait can resume it.
+
+        A wait returns out of `_run_react_loop`; the stage-entry loop then
+        calls it again with the SAME `turn` and the SAME stage dict, so a
+        snapshot keyed on (stage name, turn) identifies exactly that
+        re-entry. Consuming it once keeps it from leaking into a later stage.
+        """
+        self._stage_resume = {
+            'stage': str(stage_name),
+            'turn': turn,
+            'tools_called': set(tools_called or ()),
+            'stage_turn': stage_turn,
+            'claim_bounces': claim_bounces,
+            'peak': self._stage_peak_ratio,
+        }
+
+    def _take_stage_progress(self, stage_name, turn):
+        """Return and CLEAR the snapshot for this (stage, turn), else None."""
+        snapshot = getattr(self, '_stage_resume', None)
+        if not snapshot:
+            return None
+        if (snapshot.get('stage') == str(stage_name)
+                and snapshot.get('turn') == turn):
+            self._stage_resume = None
+            return snapshot
+        return None
+
     def _run_react_loop(self, start_turn, stage, stage_prompt=""):
         """Runs the ReAct turn loop for a single prompt stage."""
         turn = start_turn
@@ -3606,18 +3656,34 @@ class Agent:
         # THIS stage's peak. The guard keeps a detached handler (which runs through
         # this same loop while _compressing is set) from wiping the outer stage's peak.
         if not self._compressing:
-            self._stage_peak_ratio = 0.0
+            # A wait parks the agent and re-enters this loop at the SAME
+            # turn with the SAME stage dict. Restoring the snapshot keeps the
+            # stage Required Tools, its turn count, its bounce budget and its
+            # peak context ratio; without it every wait restarts the stage.
+            resume = self._take_stage_progress(stage_name, start_turn)
+            if resume is None:
+                self._stage_peak_ratio = 0.0
+            else:
+                self._stage_peak_ratio = max(self._stage_peak_ratio,
+                                             resume.get('peak') or 0.0)
             # Remember the stage prompt so a venue /compress can re-inject it.
             self._current_stage_prompt = stage_prompt
+        else:
+            resume = None
         required_tools = set(stage.get("required_tools", []) or [])
         exit_tools = set(stage.get("exit_tools", []) or [])
         allowed_tools = set(stage.get("allowed_tools", []) or [])
         # One definition of the failure target (see _stage_failure_target), so a
         # stage without `Fail Target` cannot default differently per path.
         fail_target = self._stage_failure_target(stage)
-        tools_called = set()
-        stage_turn = 0
-        claim_bounces = 0
+        if resume is not None:
+            tools_called = set(resume.get('tools_called') or ())
+            stage_turn = resume.get('stage_turn') or 0
+            claim_bounces = resume.get('claim_bounces') or 0
+        else:
+            tools_called = set()
+            stage_turn = 0
+            claim_bounces = 0
 
         # If allowed_tools is specified, ensure required and exit tools are callable.
         effective_allowed = None
@@ -3907,10 +3973,12 @@ class Agent:
                     stage, tool_name, args, stage_turn, turn, fail_target,
                     exits_stage=True)
                 if hook_failure is not None:
+                    self._pending_wait = None
                     return self._hook_stage_failure(stage, hook_failure, turn, fail_target)
                 if tool_result is _WAIT_SENTINEL:
                     request = getattr(self, '_pending_wait', None) or {}
                     self._pending_wait = None
+                    self._remember_stage_progress(stage_name, turn, tools_called, stage_turn, claim_bounces)
                     return '', 'WAIT:%s:%s' % (request.get('event', ''),
                                                   request.get('timeout') or ''), turn
 
@@ -3995,10 +4063,12 @@ class Agent:
                         stage, tool_name, args, stage_turn, turn, fail_target,
                         exits_stage=True)
                     if hook_failure is not None:
+                        self._pending_wait = None
                         return self._hook_stage_failure(stage, hook_failure, turn, fail_target)
                     if tool_result is _WAIT_SENTINEL:
                         request = getattr(self, '_pending_wait', None) or {}
                         self._pending_wait = None
+                        self._remember_stage_progress(stage_name, turn, tools_called, stage_turn, claim_bounces)
                         return '', 'WAIT:%s:%s' % (request.get('event', ''),
                                                       request.get('timeout') or ''), turn
 
@@ -4085,10 +4155,12 @@ class Agent:
                         stage, tool_name, args, stage_turn, turn, fail_target,
                         exits_stage=False)
                     if hook_failure is not None:
+                        self._pending_wait = None
                         return self._hook_stage_failure(stage, hook_failure, turn, fail_target)
                     if tool_result is _WAIT_SENTINEL:
                         request = getattr(self, '_pending_wait', None) or {}
                         self._pending_wait = None
+                        self._remember_stage_progress(stage_name, turn, tools_called, stage_turn, claim_bounces)
                         return "", "WAIT:%s:%s" % (request.get('event', ''),
                                                    request.get('timeout') or ''), turn
 
@@ -4368,6 +4440,17 @@ class Agent:
             self.history.append({"role": "user", "content": snap_prompt})
             self.logger.log_turn(turn, self.history)
             digest, status, turn = self._run_react_loop(turn + 1, handler_stage, snap_prompt)
+            if str(status).startswith('WAIT:'):
+                # Defence in depth: wait_tool refuses to run here, but if any
+                # tool ever manages to park a handler, say so instead of
+                # blaming the digest. Detached handlers cannot wait.
+                self.history = original_history
+                self.logger.log_compression(
+                    f"Snap handler '{handler_name}' tried to park on "
+                    f"'{str(status)[len('WAIT:'):]}'; detached handlers cannot "
+                    f"wait. Keeping the original history.",
+                    heading=False)
+                return original_turn
             if status != "DONE" or not digest or not digest.strip():
                 # Handler failed/aborted: keep the original conversation intact
                 # rather than losing it. The context did NOT change, so the active
@@ -4714,6 +4797,14 @@ class Agent:
         self.history.append({"role": "user", "content": reflection_prompt})
         self.logger.log_turn(turn, self.history)
         digest, status, turn = self._run_react_loop(turn + 1, reflection_stage, reflection_prompt)
+        if str(status).startswith('WAIT:'):
+            # See the Snap handler: a detached reflection stage cannot park,
+            # and its wait would never be serviced.
+            self.logger.log_error(
+                'compression',
+                'L2 reflection tried to park on %r; detached handlers cannot '
+                'wait.' % str(status)[len('WAIT:'):])
+            return None, turn
         if status != "DONE" or not digest or not digest.strip():
             return None, turn
         return digest.strip(), turn
