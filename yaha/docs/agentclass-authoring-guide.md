@@ -592,3 +592,48 @@ hanging.
 Not in round 1: multi-message streaming beyond explicit sends, a relay process
 for peers that cannot reach an agent directly, TLS/identity/ACLs, protocol v2 and
 endpoint discovery.
+
+Session logs and snap files
+---------------------------
+
+Every agent writes a markdown log under `.yaha/logs/<session>/` (gitignored). The
+session starts on `<Class>-<id>.md`. A context compression (stage Snap, L1 safety
+truncation, L2 cold restart, or `/compress`) ROTATES the active log to a new file
+`<Class>-<id>-snap-1.md`, `-snap-2.md`, ... and the body of that file is the
+post-compression context the agent is now running on. Later turns and tool
+results append to it, so the active log always mirrors the current context
+window. Previous files are frozen for review: they are never written again.
+
+The snap file's YAML frontmatter describes the compression that opened it:
+
+```yaml
+---
+agent_class: Coder
+agent_id: a1b2c3
+snap_index: 2
+snap_label: SNAP          # SNAP | L2 | L1 | L1 (L2 failed) | L1 forced
+previous_log: Coder-a1b2c3-snap-1.md
+rotated_at: 2026-10-17 16:42:11
+stage: Coding
+phase: stage-end
+handler: Compression
+before_tokens: 93240
+after_tokens: 40112
+delta_tokens: 53128
+before_ratio: 0.728
+after_ratio: 0.313
+target_ratio: 0.400
+truncated: 0
+compress_count: 2
+---
+```
+
+Values are YAML-safe (quoted when they contain significant characters), so the
+block can be machine-read. A handler that fails to produce a digest does NOT
+rotate - the context is unchanged - and appends a diagnostic note instead; a
+rotation that cannot be written is reported to the silent recovered-error log
+(`.yaha/logs/<session>/error.log`, `category=snap-log-rotation`) and never breaks
+the run. A new task on the same agent appends a `## New Task` block to the active
+snap log rather than truncating it, so compressed history is never lost. The
+frontmatter `task:` field is the SESSION-OPENING task; each later task is
+recorded in its own `## New Task` body block.

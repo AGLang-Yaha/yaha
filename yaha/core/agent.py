@@ -2745,7 +2745,17 @@ class Agent:
             self._usage_is_predicted = True
             note = ('L1 forced truncation: compressed %d tool result(s). '
                     '~%d -> ~%d tokens (est.).' % (truncated, before, after))
-            self.logger.log_compression(note)
+            # The context changed -> rotate to a fresh active log.
+            self.logger.log_compression_restart(
+                self.history, note, label='L1 forced',
+                stage='venue', phase='/compress 1',
+                before_tokens=before, after_tokens=after,
+                delta_tokens=before - after,
+                before_ratio=(f"{before / self.context_size:.3f}"
+                              if self.context_size else None),
+                after_ratio=(f"{after / self.context_size:.3f}"
+                             if self.context_size else None),
+                truncated=truncated, compress_count=self.compress_count)
             self.ui.display_compression(self.config.name, self.agent_id,
                                         before, after, 'L1', self.compress_count)
         return False, self._current_turn
@@ -4019,8 +4029,13 @@ class Agent:
             digest, status, turn = self._run_react_loop(turn + 1, handler_stage, snap_prompt)
             if status != "DONE" or not digest or not digest.strip():
                 # Handler failed/aborted: keep the original conversation intact
-                # rather than losing it.
+                # rather than losing it. The context did NOT change, so the active
+                # log does not rotate - only a diagnostic note is appended.
                 self.history = original_history
+                self.logger.log_compression(
+                    f"Snap handler '{handler_name}' produced no digest after stage "
+                    f"'{stage_name}' (status: {status}); keeping the original history.",
+                    heading=False)
                 return original_turn
 
             # Cold restart: rebuild system prompt so the MEMORY INDEX is
@@ -4037,11 +4052,22 @@ class Agent:
             self._usage_is_predicted = True
             note = (f"Snap handler '{handler_name}' after stage '{stage_name}'. "
                     f"~{before_tokens} -> ~{final_tokens} tokens (est.).")
-            self.logger.log_compression_restart(self.history, note)
+            # ROTATE: the post-snap context becomes the NEW active log, with the
+            # compression metadata in its frontmatter; the previous file is frozen.
+            self.logger.log_compression_restart(
+                self.history, note, label='SNAP',
+                stage=stage_name, phase=phase, handler=handler_name,
+                before_tokens=before_tokens, after_tokens=final_tokens,
+                delta_tokens=before_tokens - final_tokens,
+                before_ratio=f"{ratio:.3f}",
+                after_ratio=f"{self._context_usage_ratio():.3f}",
+                target_ratio=f"{target:.3f}",
+                truncated=0, compress_count=self.compress_count)
             # SNAP MARKER: a compression must be VISIBLE and attributable - record
             # when it happened, in which stage, and which events that stage had
             # already signalled.
-            self.logger.log_compression(self._mark_snap(stage_name, phase))
+            self.logger.log_compression(self._mark_snap(stage_name, phase),
+                                        heading=False)
             self.ui.display_compression(self.config.name, self.agent_id,
                                         before_tokens, final_tokens, "SNAP", self.compress_count)
 
@@ -4054,7 +4080,7 @@ class Agent:
                 warning = (f"Snap handler '{handler_name}' left the context at "
                            f"{reached * 100:.1f}%, above the configured "
                            f"{target * 100:.0f}% target.")
-                self.logger.log_compression(f"{note} {warning}")
+                self.logger.log_compression(f"{note} {warning}", heading=False)
                 self.ui.display_warning(self.config.name, self.agent_id, warning)
             return turn
         finally:
@@ -4143,7 +4169,16 @@ class Agent:
                 self._usage_is_predicted = True
                 note = (f"L1 safety truncation: compressed {truncated} tool result(s). "
                         f"~{before_tokens} -> ~{after_tokens} tokens (est.).")
-                self.logger.log_compression(note)
+                # The context changed -> rotate to a fresh active log.
+                self.logger.log_compression_restart(
+                    self.history, note, label='L1',
+                    stage=(stage or {}).get('name', 'Stage'),
+                    phase='strict-watermark',
+                    before_tokens=before_tokens, after_tokens=after_tokens,
+                    delta_tokens=before_tokens - after_tokens,
+                    before_ratio=f"{ratio:.3f}", after_ratio=f"{after_l1:.3f}",
+                    target_ratio=f"{bar:.3f}", truncated=truncated,
+                    compress_count=self.compress_count)
                 self.ui.display_compression(self.config.name, self.agent_id,
                                             before_tokens, after_tokens, "L1", self.compress_count)
             return False, turn
@@ -4372,7 +4407,17 @@ class Agent:
                 self._usage_is_predicted = True
                 note = (f"L1 truncation: compressed {compressed_n} tool result(s). "
                         f"~{before_tokens} -> ~{after_l1_tokens} tokens (est.).")
-                self.logger.log_compression(note)
+                # The context changed -> rotate to a fresh active log.
+                self.logger.log_compression_restart(
+                    self.history, note, label='L1',
+                    stage=stage.get('name', 'Stage'), phase='l1-only',
+                    before_tokens=before_tokens, after_tokens=after_l1_tokens,
+                    delta_tokens=before_tokens - after_l1_tokens,
+                    before_ratio=(f"{before_tokens / self.context_size:.3f}"
+                                  if self.context_size else None),
+                    after_ratio=f"{after_l1:.3f}",
+                    target_ratio=f"{target:.3f}", truncated=compressed_n,
+                    compress_count=self.compress_count)
                 self.ui.display_compression(self.config.name, self.agent_id,
                                             before_tokens, after_l1_tokens, "L1", self.compress_count)
                 return False, turn
@@ -4386,7 +4431,21 @@ class Agent:
                 note = (f"L1 truncation: compressed {compressed_n} tool result(s). "
                         f"L2 reflection failed; keeping L1-compressed history "
                         f"(~{before_tokens} -> ~{after_l1_tokens} tokens, est.).")
-                self.logger.log_compression(note)
+                reason = ('Compression stage missing (no summary instructions to '
+                          'reflect with)'
+                          if self._compression_handler() is None
+                          else 'reflection returned no digest')
+                self.logger.log_compression_restart(
+                    self.history, note, label='L1 (L2 failed)',
+                    stage=stage.get('name', 'Stage'), phase='l2-failed',
+                    reason=reason,
+                    before_tokens=before_tokens, after_tokens=after_l1_tokens,
+                    delta_tokens=before_tokens - after_l1_tokens,
+                    before_ratio=f"{before_tokens / self.context_size:.3f}"
+                    if self.context_size else None,
+                    after_ratio=f"{after_l1:.3f}",
+                    target_ratio=f"{target:.3f}", truncated=compressed_n,
+                    compress_count=self.compress_count)
                 self.ui.display_compression(self.config.name, self.agent_id,
                                             before_tokens, after_l1_tokens, "L1 (L2 failed)", self.compress_count)
                 return False, turn
@@ -4405,12 +4464,22 @@ class Agent:
             self._usage_is_predicted = True
             note = (f"L2 reflection + cold restart from stage '{stage.get('name', 'Stage')}'. "
                     f"~{before_tokens} -> ~{final_tokens} tokens (est.).")
-            self.logger.log_compression_restart(self.history, note)
+            # ROTATE: the post-L2 context becomes the new active log.
+            self.logger.log_compression_restart(
+                self.history, note, label='L2',
+                stage=stage.get('name', 'Stage'), phase='l2-cold-restart',
+                before_tokens=before_tokens, after_tokens=final_tokens,
+                delta_tokens=before_tokens - final_tokens,
+                before_ratio=f"{before_tokens / self.context_size:.3f}"
+                if self.context_size else None,
+                after_ratio=f"{self._context_usage_ratio():.3f}",
+                target_ratio=f"{target:.3f}", truncated=compressed_n,
+                compress_count=self.compress_count)
             # SNAP MARKER: the L1/L2 cold restart is a compression too, so mark it
             # with the same visible attribution as the handler Snap path.
             self.logger.log_compression(
                 self._mark_snap(stage.get('name', 'Stage'), 'l2-cold-restart',
-                                history=False))
+                                history=False), heading=False)
             self.ui.display_compression(self.config.name, self.agent_id,
                                         before_tokens, final_tokens, "L2", self.compress_count)
             return True, turn
