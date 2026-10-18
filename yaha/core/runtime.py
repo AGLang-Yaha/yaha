@@ -180,7 +180,8 @@ class AgentHandle:
     """Bookkeeping for one live agent in the runtime."""
 
     __slots__ = ("name", "tag", "agent", "generator", "status",
-                 "wait_event", "result", "entered")
+                 "wait_event", "wait_deadline", "wait_result", "result",
+                 "entered")
 
     def __init__(self, name, tag, agent, generator=None):
         self.name = name
@@ -189,6 +190,10 @@ class AgentHandle:
         self.generator = generator
         self.status = READY
         self.wait_event = None
+        # Timed cooperative waits (wait_tool): None means no timeout.
+        self.wait_deadline = None
+        # Why the last wait released us: 'event' or 'timeout'.
+        self.wait_result = None
         self.result = None
         self.entered = []
 
@@ -450,9 +455,51 @@ class AgentRuntime:
                 continue
             handle.status = READY
             handle.wait_event = None
+            handle.wait_deadline = None
+            handle.wait_result = 'event'
             self.ready.append(handle)
             released += 1
         return released
+
+    def _expire_wait_deadlines(self):
+        """Release only TIMED waits whose deadline has passed."""
+        now = time.monotonic()
+        released = 0
+        for name in list(self.waiting):
+            remaining = []
+            for handle in self.waiting.get(name) or []:
+                if handle.status == DEAD:
+                    continue
+                deadline = handle.wait_deadline
+                if deadline is not None and deadline <= now:
+                    handle.status = READY
+                    handle.wait_event = None
+                    handle.wait_deadline = None
+                    handle.wait_result = 'timeout'
+                    self.ready.append(handle)
+                    released += 1
+                else:
+                    remaining.append(handle)
+            if remaining:
+                self.waiting[name] = remaining
+            else:
+                self.waiting.pop(name, None)
+        return released
+
+    def _next_wait_deadline(self, names=None):
+        """Earliest pending timed deadline (optionally scoped to a group)."""
+        scope = set(str(n) for n in names) if names is not None else None
+        earliest = None
+        for waiters in self.waiting.values():
+            for handle in waiters:
+                if scope is not None and handle.name not in scope:
+                    continue
+                deadline = handle.wait_deadline
+                if deadline is None or handle.status == DEAD:
+                    continue
+                if earliest is None or deadline < earliest:
+                    earliest = deadline
+        return earliest
 
     def consume_event(self, name):
         """Consume an event at a stage-boundary wait (the auto-reset read).
@@ -486,7 +533,13 @@ class AgentRuntime:
             # handles HERE, on the scheduler thread, before deciding anything.
             self._drain_endpoint_notifications()
             self._drain_job_notifications()
+            self._expire_wait_deadlines()
             if not self.ready:
+                deadline = self._next_wait_deadline()
+                if deadline is not None:
+                    remaining = max(0.0, deadline - time.monotonic())
+                    time.sleep(min(0.05, remaining))
+                    continue
                 if self._endpoint_wait_live():
                     # An endpoint's producer is an EXTERNAL peer, so "nothing is
                     # runnable" is NOT "no progress is possible": wait for
@@ -574,6 +627,7 @@ class AgentRuntime:
             # Foreign-thread wakes become ready handles on the scheduler thread.
             self._drain_endpoint_notifications()
             self._drain_job_notifications()
+            self._expire_wait_deadlines()
             # Adopt peers a member started during this drive.
             for name in list(self.pool):
                 if name not in known:
@@ -590,6 +644,15 @@ class AgentRuntime:
                     continue
                 self._step(handle)
                 continue
+            # A timed wait in the group may still be running its clock down.
+            deadline = self._next_wait_deadline(group)
+            if deadline is not None:
+                remaining = max(0.0, deadline - time.monotonic())
+                if remaining > 0:
+                    time.sleep(min(0.05, remaining))
+                    continue
+                self._expire_wait_deadlines()
+                continue
             # Nothing in the group is ready: members wait on some event. This is
             # a normal pause - report it, never claim a deadlock.
             return 'blocked'
@@ -597,6 +660,10 @@ class AgentRuntime:
     def _step(self, handle):
         """Advance one agent up to its next stage boundary."""
         handle.status = RUNNING
+        try:
+            handle.agent._runtime_handle = handle
+        except Exception:
+            pass
         # Publish before stepping so the header names the agent that is
         # really producing output during this step.
         stage_now = handle.entered[-1] if handle.entered else None
@@ -614,8 +681,17 @@ class AgentRuntime:
         kind = token[0]
         if kind == "wait":
             name = str(token[1])
+            timeout = None
+            if len(token) > 2 and token[2] is not None:
+                try:
+                    timeout = float(token[2])
+                except (TypeError, ValueError):
+                    timeout = None
             handle.status = WAITING
             handle.wait_event = name
+            handle.wait_result = None
+            handle.wait_deadline = ((time.monotonic() + timeout)
+                                    if timeout and timeout > 0 else None)
             self.waiting.setdefault(name, []).append(handle)
             if is_ep(name):
                 # A fresh endpoint wait gets a FULL idle budget measured from

@@ -299,6 +299,24 @@
     }
   },
   {
+    "name": "wait_tool",
+    "description": "Wait for a named multi-agent event, optionally with a timeout. Returns 'event <name> fired' or 'timeout after N s'. In a single-agent run the event is inactive and an error is returned at once.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "event": {
+          "type": "string",
+          "description": "Event name to wait for."
+        },
+        "timeout": {
+          "type": "number",
+          "description": "Optional seconds to wait."
+        }
+      },
+      "required": ["event"]
+    }
+  },
+  {
     "name": "load_class",
     "description": "Dynamically load an Agent Class markdown file into this session's shared class map, so the classes it defines can be spawned (subject to the spawner's Agentset; ANY lifts that constraint).",
     "parameters": {
