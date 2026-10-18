@@ -3608,6 +3608,35 @@ class Agent:
         # Match the loop-top interrupt path, which does not advance the turn.
         return (f"Interrupt: {label} requested.", deferred, turn)
 
+    def _remember_stage_progress(self, stage_name, turn, tools_called,
+                                 stage_turn, claim_bounces):
+        """Snapshot the per-stage loop state so a wait can resume it.
+
+        A wait returns out of `_run_react_loop`; the stage-entry loop then
+        calls it again with the SAME `turn` and the SAME stage dict, so a
+        snapshot keyed on (stage name, turn) identifies exactly that
+        re-entry. Consuming it once keeps it from leaking into a later stage.
+        """
+        self._stage_resume = {
+            'stage': str(stage_name),
+            'turn': turn,
+            'tools_called': set(tools_called or ()),
+            'stage_turn': stage_turn,
+            'claim_bounces': claim_bounces,
+            'peak': self._stage_peak_ratio,
+        }
+
+    def _take_stage_progress(self, stage_name, turn):
+        """Return and CLEAR the snapshot for this (stage, turn), else None."""
+        snapshot = getattr(self, '_stage_resume', None)
+        if not snapshot:
+            return None
+        if (snapshot.get('stage') == str(stage_name)
+                and snapshot.get('turn') == turn):
+            self._stage_resume = None
+            return snapshot
+        return None
+
     def _run_react_loop(self, start_turn, stage, stage_prompt=""):
         """Runs the ReAct turn loop for a single prompt stage."""
         turn = start_turn
@@ -3616,18 +3645,34 @@ class Agent:
         # THIS stage's peak. The guard keeps a detached handler (which runs through
         # this same loop while _compressing is set) from wiping the outer stage's peak.
         if not self._compressing:
-            self._stage_peak_ratio = 0.0
+            # A wait parks the agent and re-enters this loop at the SAME
+            # turn with the SAME stage dict. Restoring the snapshot keeps the
+            # stage Required Tools, its turn count, its bounce budget and its
+            # peak context ratio; without it every wait restarts the stage.
+            resume = self._take_stage_progress(stage_name, start_turn)
+            if resume is None:
+                self._stage_peak_ratio = 0.0
+            else:
+                self._stage_peak_ratio = max(self._stage_peak_ratio,
+                                             resume.get('peak') or 0.0)
             # Remember the stage prompt so a venue /compress can re-inject it.
             self._current_stage_prompt = stage_prompt
+        else:
+            resume = None
         required_tools = set(stage.get("required_tools", []) or [])
         exit_tools = set(stage.get("exit_tools", []) or [])
         allowed_tools = set(stage.get("allowed_tools", []) or [])
         # One definition of the failure target (see _stage_failure_target), so a
         # stage without `Fail Target` cannot default differently per path.
         fail_target = self._stage_failure_target(stage)
-        tools_called = set()
-        stage_turn = 0
-        claim_bounces = 0
+        if resume is not None:
+            tools_called = set(resume.get('tools_called') or ())
+            stage_turn = resume.get('stage_turn') or 0
+            claim_bounces = resume.get('claim_bounces') or 0
+        else:
+            tools_called = set()
+            stage_turn = 0
+            claim_bounces = 0
 
         # If allowed_tools is specified, ensure required and exit tools are callable.
         effective_allowed = None
@@ -3922,6 +3967,7 @@ class Agent:
                 if tool_result is _WAIT_SENTINEL:
                     request = getattr(self, '_pending_wait', None) or {}
                     self._pending_wait = None
+                    self._remember_stage_progress(stage_name, turn, tools_called, stage_turn, claim_bounces)
                     return '', 'WAIT:%s:%s' % (request.get('event', ''),
                                                   request.get('timeout') or ''), turn
 
@@ -4011,6 +4057,7 @@ class Agent:
                     if tool_result is _WAIT_SENTINEL:
                         request = getattr(self, '_pending_wait', None) or {}
                         self._pending_wait = None
+                        self._remember_stage_progress(stage_name, turn, tools_called, stage_turn, claim_bounces)
                         return '', 'WAIT:%s:%s' % (request.get('event', ''),
                                                       request.get('timeout') or ''), turn
 
@@ -4102,6 +4149,7 @@ class Agent:
                     if tool_result is _WAIT_SENTINEL:
                         request = getattr(self, '_pending_wait', None) or {}
                         self._pending_wait = None
+                        self._remember_stage_progress(stage_name, turn, tools_called, stage_turn, claim_bounces)
                         return "", "WAIT:%s:%s" % (request.get('event', ''),
                                                    request.get('timeout') or ''), turn
 
