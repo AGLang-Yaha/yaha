@@ -2530,10 +2530,11 @@ class Agent:
         lines = ['%s in %s: %d file(s)' % (owner, folder, len(files))]
         for pos, entry in enumerate(files, 1):
             size = entry.get('size')
-            size_text = ('%7.1f KB' % (size / 1024.0)) if size else '     ? KB'
-            lines.append('  [%d] %-4s %s  %s  %s'
-                         % (pos, entry['kind'], entry['name'],
-                            size_text, entry.get('mtime', '-')))
+            size_text = ('%7.1f KB' % (size / 1024.0)) if size is not None else '     ? KB'
+            lines.append('  [%d] %-4s %s  %s  %s  %s'
+                         % (pos, entry['kind'], entry['name'], size_text,
+                            entry.get('mtime', '-'),
+                            log_browser.summary(entry)))
         lines.append('open: /history log <index|base|snap-N>   '
                      '(inside: n p g d f b l q)')
         self.ui.interrupt_info(name, agent_id, 'Interrupt History Logs',
@@ -2550,10 +2551,12 @@ class Agent:
             return
         pos = log_browser.resolve(files, operand)
         if pos is None:
-            self.ui.display_warning(
-                name, agent_id,
-                "No log file matches '%s'. Use /history logs to list them."
-                % (operand or ''))
+            if str(operand or '').strip() in ('', 'base', '0'):
+                message = ('No base log; use /history logs to pick a file.')
+            else:
+                message = ("No log file matches '%s'. Use /history logs to "
+                           "list them." % operand)
+            self.ui.display_warning(name, agent_id, message)
             return
         page = 1
         while True:
@@ -2582,6 +2585,16 @@ class Agent:
                     pos, page = pos - 1, 1
                 continue
             if low == 'l':
+                # Re-read the folder: a snap produced while the pager is open
+                # must become visible (and `f` must see the new end).
+                files = log_browser.log_files(agent)
+                if not files:
+                    self.ui.display_warning(
+                        name, agent_id,
+                        'no log files found for %s' % (label or 'this agent'))
+                    return
+                pos = min(pos, len(files) - 1)
+                page = 1
                 self._venue_history_logs(agent, label)
                 continue
             verb, _, operand_text = key.partition(' ')
