@@ -16,6 +16,7 @@ from ..tools.async_tools import async_bash_tool, poll_async_tool
 from ..tools.skill_tools import load_skill
 from ..ui.terminal import YAHAUI, ASK_INTERRUPT_SENTINEL
 from . import interrupt_commands as ic
+from . import log_browser
 from .chain import ChainBudget, ChainWalk, StageExit
 from .context_calibration import ContextCalibration
 from .runtime import RuntimeDeadlockError, is_placeholder
@@ -2513,6 +2514,131 @@ class Agent:
         lines.append('nav: n=next page  p=prev page  g <page>  d <idx>=detail  q=quit')
         return (chr(10).join(lines), page, pages)
 
+    # --- venue: on-disk log browsing (read-only) ---------------------------
+
+    def _venue_history_logs(self, agent, label=''):
+        '''List the agent's base + snap-N log files (read-only).'''
+        name, agent_id = self.config.name, self.agent_id
+        files = log_browser.log_files(agent)
+        owner = ('logs of ' + label) if label else 'logs'
+        folder = log_browser.log_dir(agent) or '(unknown folder)'
+        if not files:
+            self.ui.display_warning(
+                name, agent_id,
+                '%s: no log files found in %s' % (owner, folder))
+            return
+        lines = ['%s in %s: %d file(s)' % (owner, folder, len(files))]
+        for pos, entry in enumerate(files, 1):
+            size = entry.get('size')
+            size_text = ('%7.1f KB' % (size / 1024.0)) if size else '     ? KB'
+            lines.append('  [%d] %-4s %s  %s  %s'
+                         % (pos, entry['kind'], entry['name'],
+                            size_text, entry.get('mtime', '-')))
+        lines.append('open: /history log <index|base|snap-N>   '
+                     '(inside: n p g d f b l q)')
+        self.ui.interrupt_info(name, agent_id, 'Interrupt History Logs',
+                               chr(10).join(lines))
+
+    def _venue_log_browser(self, agent, label, operand):
+        '''Page ONE log file; f/b walk ACROSS the session's snap logs.'''
+        name, agent_id = self.config.name, self.agent_id
+        files = log_browser.log_files(agent)
+        if not files:
+            self.ui.display_warning(
+                name, agent_id,
+                'no log files found for %s' % (label or 'this agent'))
+            return
+        pos = log_browser.resolve(files, operand)
+        if pos is None:
+            self.ui.display_warning(
+                name, agent_id,
+                "No log file matches '%s'. Use /history logs to list them."
+                % (operand or ''))
+            return
+        page = 1
+        while True:
+            entry = files[pos]
+            text, page, pages = log_browser.render_page(
+                entry, page, log_browser.PAGE_SIZE,
+                position=pos + 1, total_files=len(files))
+            self.ui.interrupt_info(name, agent_id, 'Interrupt History Log', text)
+            raw = self.ui.interrupt_read('history! ')
+            if raw is None:
+                return
+            key = str(raw).strip() or 'n'
+            low = key.lower()
+            if low in ('q', 'quit', 'exit'):
+                return
+            if low == 'f':
+                if pos + 1 >= len(files):
+                    self.ui.display_warning(name, agent_id, 'Already at the newest log file.')
+                else:
+                    pos, page = pos + 1, 1
+                continue
+            if low == 'b':
+                if pos <= 0:
+                    self.ui.display_warning(name, agent_id, 'Already at the oldest log file.')
+                else:
+                    pos, page = pos - 1, 1
+                continue
+            if low == 'l':
+                self._venue_history_logs(agent, label)
+                continue
+            verb, _, operand_text = key.partition(' ')
+            verb = verb.lower()
+            operand_text = operand_text.strip()
+            if verb in ('n', 'next', 'p', 'prev', 'previous'):
+                step = 1 if verb in ('n', 'next') else -1
+                if step > 0 and page >= pages:
+                    self.ui.display_warning(name, agent_id, 'Already at the newest page.')
+                elif step < 0 and page <= 1:
+                    self.ui.display_warning(name, agent_id, 'Already at the oldest page.')
+                else:
+                    page += step
+                continue
+            if verb == 'g':
+                try:
+                    target_page = int(operand_text)
+                except (TypeError, ValueError):
+                    self.ui.display_warning(name, agent_id, 'Usage: g <page>')
+                    continue
+                if target_page < 1 or target_page > pages:
+                    self.ui.display_warning(
+                        name, agent_id,
+                        'Page %d is out of range 1..%d.' % (target_page, pages))
+                page = max(1, min(target_page, pages))
+                continue
+            if verb == 'd':
+                try:
+                    line_no = int(operand_text)
+                except (TypeError, ValueError):
+                    self.ui.display_warning(name, agent_id, 'Usage: d <line>')
+                    continue
+                try:
+                    with open(entry['path'], 'r', encoding='utf-8',
+                              errors='replace') as handle:
+                        file_lines = handle.read().splitlines()
+                except Exception as exc:
+                    self.ui.display_warning(
+                        name, agent_id,
+                        'cannot read %s: %s' % (entry['name'], exc))
+                    continue
+                if line_no < 1 or line_no > len(file_lines):
+                    self.ui.display_warning(
+                        name, agent_id,
+                        'No line %d (the file has %d).'
+                        % (line_no, len(file_lines)))
+                    continue
+                self.ui.interrupt_info(
+                    name, agent_id,
+                    'Interrupt History Log [%d]' % line_no,
+                    file_lines[line_no - 1])
+                continue
+            self.ui.display_warning(
+                name, agent_id,
+                "Unknown log key '%s'. Use n, p, g <page>, d <line>, f, b, l, or q."
+                % key)
+
     def _venue_available_ids(self):
         """A short 'available: ...' list for an unknown-ID warning."""
         ids = ['%s/%s' % (self.config.name, self.agent_id)]
@@ -2579,6 +2705,25 @@ class Agent:
         label = ''
         page_size = 10
         tokens = str(arg).split() if arg else []
+        # On-disk logs (base + frozen snap-N): list and page them read-only.
+        if tokens and tokens[0].lower() in ('logs', 'files'):
+            log_target = self
+            log_label = ''
+            if len(tokens) > 1:
+                found = self._venue_find_history_target(tokens[1])
+                if found is None:
+                    self.ui.display_warning(
+                        name, agent_id,
+                        "No agent matches ID '%s'. %s"
+                        % (tokens[1], self._venue_available_ids()))
+                    return
+                log_target, log_label = found
+            self._venue_history_logs(log_target, log_label)
+            return
+        if tokens and tokens[0].lower() in ('log', 'file'):
+            operand = tokens[1] if len(tokens) > 1 else ''
+            self._venue_log_browser(self, '', operand)
+            return
         size_token = None
         if len(tokens) == 1:
             found = self._venue_find_history_target(tokens[0])
