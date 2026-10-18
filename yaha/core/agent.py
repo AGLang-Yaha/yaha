@@ -1180,8 +1180,19 @@ class Agent:
         Never blocks the scheduler: the ReAct loop returns a WAIT status and the
         stage driver parks this agent, so peers keep running. In a single-agent
         run nobody can signal the event, so it returns immediately with the
-        "Inactivable event" error instead of sleeping.
+        "Inactivable event" error instead of sleeping. A detached
+        compression handler cannot park at all, so there the call is
+        refused outright.
         """
+        if getattr(self, '_compressing', False):
+            # A Snap/L2 handler runs detached from every peer stage: nothing
+            # could ever service this wait, and the handler sites treat any
+            # non-DONE status as a failed digest - which would silently skip
+            # the compression.
+            self._pending_wait = None
+            return ('Error: wait_tool is unavailable inside a detached '
+                    'compression handler; compression handlers cannot park. '
+                    'Finish the digest.')
         name = str(event or '').strip()
         if not name:
             return 'Error: wait_tool requires an event name.'
@@ -4429,6 +4440,17 @@ class Agent:
             self.history.append({"role": "user", "content": snap_prompt})
             self.logger.log_turn(turn, self.history)
             digest, status, turn = self._run_react_loop(turn + 1, handler_stage, snap_prompt)
+            if str(status).startswith('WAIT:'):
+                # Defence in depth: wait_tool refuses to run here, but if any
+                # tool ever manages to park a handler, say so instead of
+                # blaming the digest. Detached handlers cannot wait.
+                self.history = original_history
+                self.logger.log_compression(
+                    f"Snap handler '{handler_name}' tried to park on "
+                    f"'{str(status)[len('WAIT:'):]}'; detached handlers cannot "
+                    f"wait. Keeping the original history.",
+                    heading=False)
+                return original_turn
             if status != "DONE" or not digest or not digest.strip():
                 # Handler failed/aborted: keep the original conversation intact
                 # rather than losing it. The context did NOT change, so the active
@@ -4775,6 +4797,14 @@ class Agent:
         self.history.append({"role": "user", "content": reflection_prompt})
         self.logger.log_turn(turn, self.history)
         digest, status, turn = self._run_react_loop(turn + 1, reflection_stage, reflection_prompt)
+        if str(status).startswith('WAIT:'):
+            # See the Snap handler: a detached reflection stage cannot park,
+            # and its wait would never be serviced.
+            self.logger.log_error(
+                'compression',
+                'L2 reflection tried to park on %r; detached handlers cannot '
+                'wait.' % str(status)[len('WAIT:'):])
+            return None, turn
         if status != "DONE" or not digest or not digest.strip():
             return None, turn
         return digest.strip(), turn

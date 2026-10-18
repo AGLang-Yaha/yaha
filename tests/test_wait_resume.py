@@ -4,7 +4,9 @@
 """Issue #2: a wait must not restart the stage's bookkeeping."""
 import unittest
 
+from yaha.core import agent as agent_module
 from yaha.core.agent import Agent
+from yaha.core.runtime import AgentRuntime
 
 
 def _bare_agent():
@@ -116,6 +118,53 @@ class LoopEntryWiringTests(unittest.TestCase):
             self.assertIn('_remember_stage_progress', source[site - 1],
                           'the WAIT return at relative line %d has no snapshot'
                           % (site + 1))
+
+
+class DetachedHandlerTests(unittest.TestCase):
+    """Issue #3: a compression handler must never be able to park."""
+
+    def _wait_agent(self, runtime=None, compressing=False):
+        agent = object.__new__(Agent)
+        agent.runtime = runtime
+        agent._pending_wait = None
+        agent._compressing = compressing
+        return agent
+
+    def test_latched_event_is_refused_while_compressing(self):
+        runtime = AgentRuntime()
+        runtime.set_event('go')
+        agent = self._wait_agent(runtime=runtime, compressing=True)
+
+        result = agent.wait_tool('go', timeout=5)
+
+        self.assertIn('unavailable inside a detached compression handler', result)
+        self.assertIsNone(agent._pending_wait)
+        self.assertTrue(runtime.event_is_set('go'),
+                        'the refused call leaves the latch alone')
+
+    def test_a_runtime_wait_is_refused_while_compressing(self):
+        agent = self._wait_agent(runtime=AgentRuntime(), compressing=True)
+
+        result = agent.wait_tool('go', timeout=1)
+
+        self.assertIn('unavailable inside a detached compression handler', result)
+        self.assertIsNone(agent._pending_wait, 'no snapshot may be left behind')
+
+    def test_a_normal_wait_is_unaffected(self):
+        runtime = AgentRuntime()
+        runtime.set_event('go')
+        agent = self._wait_agent(runtime=runtime, compressing=False)
+
+        result = agent.wait_tool('go', timeout=5)
+
+        self.assertEqual(result, "event 'go' fired (already latched).")
+
+    def test_both_detached_handlers_report_a_park_attempt(self):
+        import inspect
+        text = inspect.getsource(agent_module)
+
+        self.assertEqual(text.count('detached handlers cannot'), 2,
+                         'both the Snap and the L2 site must report a park')
 
 
 if __name__ == '__main__':
