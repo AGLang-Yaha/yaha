@@ -70,7 +70,7 @@ _ARG_HINTS = {
     'call': '<detached-stage>',
     'spawn': '<AgentClass> <task>',
     'resume': '[<text>]',
-    'history': '[ID] [page-size]',
+    'history': '[ID] [page-size] | logs [ID] | log <base|snap-N|index>',
     'list': '<instance|agents>',
     'load': '<path>',
     'compress': '[1|2]',
@@ -79,7 +79,7 @@ _ARG_HINTS = {
 INTERRUPT_COMMANDS = (
     InterruptCommand('help', ARG_NONE, KIND_LOOP, '', 'show this command menu', ASK_LOOP),
     InterruptCommand('status', ARG_NONE, KIND_LOOP, '', 'show the live runtime state', ASK_LOOP),
-    InterruptCommand('history', ARG_OPTIONAL, KIND_LOOP, '', 'browse the conversation history', ASK_LOOP),
+    InterruptCommand('history', ARG_OPTIONAL, KIND_LOOP, '', 'browse the conversation history (and the on-disk snap logs)', ASK_LOOP),
     InterruptCommand('memory', ARG_NONE, KIND_LOOP, '', 'show the memory index (files and descriptions)', ASK_LOOP),
     InterruptCommand('chain', ARG_NONE, KIND_LOOP, '', 'show the prompt chain and detached stages', ASK_LOOP),
     InterruptCommand('compress', ARG_OPTIONAL, KIND_LOOP, '', 'force a context compression now (1 = L1 only, 2 = L1 then L2)', ASK_LOOP),

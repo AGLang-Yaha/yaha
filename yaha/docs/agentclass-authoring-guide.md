@@ -637,3 +637,11 @@ the run. A new task on the same agent appends a `## New Task` block to the activ
 snap log rather than truncating it, so compressed history is never lost. The
 frontmatter `task:` field is the SESSION-OPENING task; each later task is
 recorded in its own `## New Task` body block.
+
+The same files are browsable from the interrupt venue (read-only, no model
+call): `/history logs` lists the base log and every frozen `snap-N` file with
+its label, stage and size, and `/history log <index|base|snap-N>` pages one of
+them. Inside that pager `n`/`p` move by page, `d <line>` shows a line in full,
+`l` returns to the listing, and `f`/`b` walk ACROSS the log files in
+chronological order - so the pre-snap context stays reachable after a
+compression.
