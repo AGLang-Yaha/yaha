@@ -687,6 +687,18 @@ class AgentRuntime:
                     timeout = float(token[2])
                 except (TypeError, ValueError):
                     timeout = None
+            # A pulse may have latched between the tool call and this park
+            # (the consumer checked the latch, then yielded). Consume it here
+            # instead of parking on an event that can never fire again.
+            event_flag = self.events.get(name)
+            if event_flag is not None and event_flag.is_set():
+                event_flag.clear()
+                handle.status = READY
+                handle.wait_event = None
+                handle.wait_deadline = None
+                handle.wait_result = 'event'
+                self.ready.append(handle)
+                return
             handle.status = WAITING
             handle.wait_event = name
             handle.wait_result = None
