@@ -119,6 +119,26 @@ _OBSERVATION_FIELD_RES = (
 # that _truncate_old_tool_results produces; either counts as a real observation.
 _TOOL_RESULT_PREFIXES = ('TOOL RESULT (', 'COMPRESSED TOOL RESULT (')
 
+WAIT_TOOL_DESCRIPTION = (
+    "Wait for a named multi-agent event, optionally with a timeout. Returns a "
+    "structured tool result whose Status is SUCCESS when the event fires or was "
+    "already latched, and TIMEOUT when the timeout elapses; the detail names the "
+    "event (and the seconds waited, on timeout). In a single-agent run the event "
+    "is inactive and an error is returned at once.")
+
+
+def _wait_result_text(event, seconds=None, timed_out=False):
+    """Format the structured tool result appended after a parked wait."""
+    if timed_out:
+        return ('TOOL RESULT (wait_tool):' + chr(10) + chr(10)
+                + '- **Status**: TIMEOUT' + chr(10)
+                + '- **Detail**: timed out after %ss waiting for event %r.'
+                % (seconds, event))
+    return ('TOOL RESULT (wait_tool):' + chr(10) + chr(10)
+            + '- **Status**: SUCCESS' + chr(10)
+            + '- **Detail**: event %r fired.' % event)
+
+
 _FABRICATED_OBSERVATION_ERROR = (
     'Malformed response: the reply writes the framework observation envelope '
     '(a fabricated tool result). Only the framework reports tool output - make '
@@ -627,11 +647,7 @@ class Agent:
                 and 'wait_tool' not in [t['name'] for t in available_tools]):
             available_tools.append({
                 "name": "wait_tool",
-                "description": ("Wait for a named multi-agent event, optionally "
-                                "with a timeout. Returns 'event <name> fired' "
-                                "or 'timeout after N s'. In a single-agent run "
-                                "the event is inactive and an error is "
-                                "returned at once."),
+                "description": WAIT_TOOL_DESCRIPTION,
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -1179,9 +1195,7 @@ class Agent:
         if consumer is not None:
             try:
                 if consumer(name):
-                    return ('TOOL RESULT (wait_tool):' + chr(10) + chr(10)
-                            + '- **Status**: SUCCESS' + chr(10)
-                            + '- **Detail**: event %r fired (already latched).' % name)
+                    return 'event %r fired (already latched).' % name
             except Exception:
                 pass
         seconds = None
@@ -2206,14 +2220,10 @@ class Agent:
                     handle = getattr(self, '_runtime_handle', None)
                     reason = getattr(handle, 'wait_result', None) if handle is not None else None
                     if reason == 'timeout':
-                        wait_text = ('TOOL RESULT (wait_tool):' + chr(10) + chr(10)
-                                     + '- **Status**: TIMEOUT' + chr(10)
-                                     + '- **Detail**: timed out after %ss waiting for event %r.'
-                                     % (wait_seconds, wait_event))
+                        wait_text = _wait_result_text(
+                            wait_event, wait_seconds, timed_out=True)
                     else:
-                        wait_text = ('TOOL RESULT (wait_tool):' + chr(10) + chr(10)
-                                     + '- **Status**: SUCCESS' + chr(10)
-                                     + '- **Detail**: event %r fired.' % wait_event)
+                        wait_text = _wait_result_text(wait_event)
                     self.history.append({'role': 'user', 'content': wait_text})
                     self.logger.log_turn(turn, self.history)
 
@@ -3907,6 +3917,7 @@ class Agent:
                     stage, tool_name, args, stage_turn, turn, fail_target,
                     exits_stage=True)
                 if hook_failure is not None:
+                    self._pending_wait = None
                     return self._hook_stage_failure(stage, hook_failure, turn, fail_target)
                 if tool_result is _WAIT_SENTINEL:
                     request = getattr(self, '_pending_wait', None) or {}
@@ -3995,6 +4006,7 @@ class Agent:
                         stage, tool_name, args, stage_turn, turn, fail_target,
                         exits_stage=True)
                     if hook_failure is not None:
+                        self._pending_wait = None
                         return self._hook_stage_failure(stage, hook_failure, turn, fail_target)
                     if tool_result is _WAIT_SENTINEL:
                         request = getattr(self, '_pending_wait', None) or {}
@@ -4085,6 +4097,7 @@ class Agent:
                         stage, tool_name, args, stage_turn, turn, fail_target,
                         exits_stage=False)
                     if hook_failure is not None:
+                        self._pending_wait = None
                         return self._hook_stage_failure(stage, hook_failure, turn, fail_target)
                     if tool_result is _WAIT_SENTINEL:
                         request = getattr(self, '_pending_wait', None) or {}

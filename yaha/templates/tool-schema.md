@@ -300,7 +300,7 @@
   },
   {
     "name": "wait_tool",
-    "description": "Wait for a named multi-agent event, optionally with a timeout. Returns 'event <name> fired' or 'timeout after N s'. In a single-agent run the event is inactive and an error is returned at once.",
+    "description": "Wait for a named multi-agent event, optionally with a timeout. Returns a structured tool result whose Status is SUCCESS when the event fires or was already latched, and TIMEOUT when the timeout elapses; the detail names the event (and the seconds waited, on timeout). In a single-agent run the event is inactive and an error is returned at once.",
     "parameters": {
       "type": "object",
       "properties": {
