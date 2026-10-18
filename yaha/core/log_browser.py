@@ -157,7 +157,11 @@ def resolve(files, operand):
     """Resolve base|snap-N|a 1-based index to a position in ``files``."""
     token = str(operand or '').strip().lower()
     if token in ('', 'base', '0'):
-        return 0
+        # Only a REAL base file can be opened as base; otherwise let the
+        # caller warn instead of silently showing snap-1.
+        if files and files[0].get('kind') == 'base':
+            return 0
+        return None
     for pos, entry in enumerate(files):
         if token == str(entry.get('name', '')).lower():
             return pos

@@ -119,6 +119,16 @@ class TestLogDiscovery(unittest.TestCase):
         self.assertIsNone(log_browser.resolve(files, 'nope'))
         self.assertIsNone(log_browser.resolve(files, '99'))
 
+    def test_resolve_base_without_a_base_file(self):
+        snaps_only = [
+            {'name': 'Tester-abc123-snap-1.md', 'kind': 'snap',
+             'index': 1, 'label': 'snap-1'},
+        ]
+        self.assertIsNone(log_browser.resolve(snaps_only, 'base'))
+        self.assertIsNone(log_browser.resolve(snaps_only, ''))
+        self.assertIsNone(log_browser.resolve(snaps_only, '0'))
+        self.assertEqual(log_browser.resolve(snaps_only, 'snap-1'), 0)
+
 
 class TestVenueLogBrowsing(unittest.TestCase):
     def setUp(self):
@@ -136,6 +146,11 @@ class TestVenueLogBrowsing(unittest.TestCase):
         self.assertIn('3 file(s)', text)
         self.assertIn('Tester-abc123-snap-2.md', text)
         self.assertIn('open: /history log', text)
+        # Each file is self-describing: label, stage and before/after tokens.
+        self.assertIn('L1', text)
+        self.assertIn('SNAP', text)
+        self.assertIn('stage Coding', text)
+        self.assertIn('900 -> 400 tokens (est.)', text)
 
     def test_browse_pages_and_walks_across_files(self):
         agent = _make_agent(self.folder, keys=['n', 'b', 'l', 'q'])
@@ -179,6 +194,59 @@ class TestVenueLogBrowsing(unittest.TestCase):
         _title, text = agent._printed['info'][-1]
         self.assertIn('history: 2 messages', text)
         self.assertIn('page 2/2', text)
+
+    def test_base_entry_points(self):
+        for arg in ('log base', 'log 1', 'log'):
+            agent = _make_agent(self.folder, keys=['q'])
+            Agent._venue_history_browser(agent, arg)
+            _title, text = agent._printed['info'][-1]
+            self.assertIn('base log', text, arg)
+            self.assertIn('Tester-abc123.md', text, arg)
+
+    def test_other_agent_listing(self):
+        other_folder = tempfile.mkdtemp(prefix='yaha_hist_other_')
+        try:
+            _write(os.path.join(other_folder, 'Helper-h99.md'), 'base\n')
+            _write(os.path.join(other_folder, 'Helper-h99-snap-1.md'),
+                   '---\nsnap_index: 1\nsnap_label: SNAP\n---\n\nhi\n')
+            helper = _make_agent(other_folder, keys=['q'])
+            helper.config = types.SimpleNamespace(name='Helper')
+            helper.agent_id = 'h99'
+            helper.logger = types.SimpleNamespace(
+                log_path=os.path.join(other_folder, 'Helper-h99.md'))
+
+            main = _make_agent(self.folder, keys=['q'])
+            main._venue_stack = [{'name': 'Helper', 'agent': helper}]
+            Agent._venue_history_browser(main, 'logs Helper')
+
+            _title, text = main._printed['info'][-1]
+            self.assertIn('Helper-h99.md', text)
+            self.assertIn('2 file(s)', text)
+            self.assertNotIn('Tester-abc123.md', text)
+        finally:
+            shutil.rmtree(other_folder, ignore_errors=True)
+
+    def test_long_line_is_truncated(self):
+        path = os.path.join(self.folder, 'Tester-abc123-snap-3.md')
+        _write(path, 'x' * 300 + '\n')
+        agent = _make_agent(self.folder)
+        files = log_browser.log_files(agent)
+        entry = [item for item in files if item['name'].endswith('snap-3.md')][0]
+
+        text, _page, _pages = log_browser.render_page(entry, 1, 40)
+
+        self.assertIn('...', text)
+        shown = [line for line in text.splitlines() if '| ' in line][0]
+        self.assertLessEqual(
+            len(shown.split('| ', 1)[1]), log_browser.LINE_DISPLAY_LIMIT)
+
+    def test_zero_byte_file_is_reported_as_zero(self):
+        open(os.path.join(self.folder, 'Tester-abc123-snap-3.md'), 'w').close()
+        agent = _make_agent(self.folder, keys=['q'])
+        Agent._venue_history_browser(agent, 'logs')
+        _title, text = agent._printed['info'][-1]
+        self.assertIn('0.0 KB', text)
+        self.assertNotIn('? KB', text)
 
 
 if __name__ == '__main__':
