@@ -1172,6 +1172,18 @@ class Agent:
         if self.runtime is None:
             return ("Error: Inactivable event '%s': no multi-agency runtime, "
                     "so no agent can signal it." % name)
+        # A one-shot pulse may have LATCHED before this call (a producer that ran
+        # early). The stage-boundary path consumes it first; do the same here,
+        # otherwise the wait would park on an event that can never fire again.
+        consumer = getattr(self.runtime, 'consume_event', None)
+        if consumer is not None:
+            try:
+                if consumer(name):
+                    return ('TOOL RESULT (wait_tool):' + chr(10) + chr(10)
+                            + '- **Status**: SUCCESS' + chr(10)
+                            + '- **Detail**: event %r fired (already latched).' % name)
+            except Exception:
+                pass
         seconds = None
         if timeout is not None:
             try:

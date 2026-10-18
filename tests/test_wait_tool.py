@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 
 from yaha.core.agent import Agent, _WAIT_SENTINEL
-from yaha.core.runtime import AgentHandle, AgentRuntime, WAITING
+from yaha.core.runtime import AgentHandle, AgentRuntime, READY, WAITING
 
 
 def _bare_agent(runtime=None):
@@ -107,3 +107,56 @@ class SentinelBranchCoverageTests(unittest.TestCase):
             self.assertIn('tool_result is _WAIT_SENTINEL', window,
                           'tool-result site at line %d has no sentinel check'
                           % (site + 1))
+
+
+class LatchedPulseTests(unittest.TestCase):
+    """A one-shot pulse that fires BEFORE the wait must not be lost."""
+
+    def test_early_pulse_is_consumed_without_parking(self):
+        runtime = AgentRuntime()
+        runtime.set_event('go')            # nobody parked -> latches
+        self.assertTrue(runtime.event_is_set('go'))
+        agent = _bare_agent(runtime=runtime)
+        started = time.monotonic()
+
+        result = agent.wait_tool('go', timeout=5)
+
+        self.assertIn('already latched', result)
+        self.assertLess(time.monotonic() - started, 0.5, 'must not park')
+        self.assertFalse(runtime.event_is_set('go'), 'latch consumed once')
+        self.assertIsNone(agent._pending_wait)
+
+    def test_early_pulse_with_timeout_reports_fired_not_timeout(self):
+        runtime = AgentRuntime()
+        runtime.set_event('go')
+        agent = _bare_agent(runtime=runtime)
+
+        result = agent.wait_tool('go', timeout=0.05)
+
+        self.assertIn('already latched', result)
+        self.assertNotIn('TIMEOUT', result)
+
+    def test_step_consumes_a_pulse_that_arrived_before_the_park(self):
+        runtime = AgentRuntime()
+        runtime.set_event('go')
+        handle = _handle('a4', ('wait', 'go', 5), None)
+        runtime.pool['a4'] = handle
+
+        runtime._step(handle)
+
+        self.assertEqual(handle.status, READY)
+        self.assertEqual(handle.wait_result, 'event')
+        self.assertNotIn('go', runtime.waiting)
+        self.assertFalse(runtime.event_is_set('go'))
+
+    def test_park_then_signal_still_works(self):
+        runtime = AgentRuntime()
+        handle = _handle('a5', ('wait', 'go', 5), None)
+        runtime.pool['a5'] = handle
+        runtime._step(handle)
+        self.assertEqual(handle.status, WAITING)
+
+        runtime.set_event('go')
+
+        self.assertEqual(handle.status, READY)
+        self.assertEqual(handle.wait_result, 'event')
