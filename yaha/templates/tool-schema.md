@@ -299,6 +299,20 @@
     }
   },
   {
+    "name": "load_class",
+    "description": "Dynamically load an Agent Class markdown file into this session's shared class map, so the classes it defines can be spawned (subject to the spawner's Agentset; ANY lifts that constraint).",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Path to the Agent Class markdown file (absolute, or relative to the workspace)."
+        }
+      },
+      "required": ["path"]
+    }
+  },
+  {
     "name": "list_files",
     "description": "Lists files and directories in the specified path. Returns entries with type indicator and size.",
     "parameters": {

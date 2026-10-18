@@ -509,6 +509,7 @@ class Agent:
                 job_id, registry=self._async_registry(), timeout=timeout),
             "web_fetch_tool": web_fetch_tool,
             "load_skill": lambda name: load_skill(name, session=self.session),
+            "load_class": lambda path: self.load_class_tool(path),
             "yaha_spawn_agent": lambda **kwargs: self.yaha_spawn_agent(**kwargs),
             "google_search_tool": lambda **kwargs: self.google_search_tool(**kwargs),
             "tavily_search_tool": lambda query, max_results=5: tavily_search_tool(query, max_results=max_results),
@@ -618,6 +619,31 @@ class Agent:
 
         # Inject Tool Schemas
         available_tools = [s for s in self.tool_schemas if s["name"] in self.config.toolset]
+        # `load_class` may postdate a workspace's tool-schema.md. A class that
+        # grants it in its Toolset still gets a built-in schema, so the tool is
+        # reachable without regenerating the workspace file.
+        if ('load_class' in (self.config.toolset or [])
+                and 'load_class' not in [t['name'] for t in available_tools]):
+            available_tools.append({
+                "name": "load_class",
+                "description": (
+                    "Dynamically load an Agent Class markdown file into this "
+                    "session's shared class map, so the classes it defines can "
+                    "be spawned (subject to the spawner's Agentset; ANY lifts "
+                    "that constraint)."),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": (
+                                "Path to the Agent Class markdown file "
+                                "(absolute, or relative to the workspace)."),
+                        }
+                    },
+                    "required": ["path"],
+                },
+            })
         # Always add internal tools if they are not in the schema
         if "restart" not in [t["name"] for t in available_tools]:
              available_tools.append({
@@ -773,15 +799,25 @@ class Agent:
 
         # Inject Authorized Sub-Agents
         prompt += "AUTHORIZED SUB-AGENTS:\n"
-        prompt += "You can ONLY spawn sub-agents of the following classes:\n"
-        for agent_name in self.config.agentset:
-            desc = ""
-            if agent_name in self.agent_classes:
-                desc = self.agent_classes[agent_name].description
-            
-            prompt += f"- {agent_name}\n"
-            if desc:
-                prompt += f"  - Description: {desc}\n"
+        agentset = list(self.config.agentset or [])
+        any_class = any(str(name).strip().upper() == 'ANY' for name in agentset)
+        if any_class:
+            prompt += ("- ANY  (no Agentset constraint: any agent class that exists "
+                       "may be spawned, including one loaded at runtime)\n")
+            for agent_name in agentset:
+                if str(agent_name).strip().upper() == 'ANY':
+                    continue
+                prompt += f"- {agent_name}\n"
+        else:
+            prompt += "You can ONLY spawn sub-agents of the following classes:\n"
+            for agent_name in agentset:
+                desc = ""
+                if agent_name in self.agent_classes:
+                    desc = self.agent_classes[agent_name].description
+
+                prompt += f"- {agent_name}\n"
+                if desc:
+                    prompt += f"  - Description: {desc}\n"
                 
         prompt += "- Inherited (spawns a sub-agent of your own class)\n\n"
 
@@ -1097,6 +1133,41 @@ class Agent:
                 except Exception:
                     pass
             self._set_event(name)
+
+    def load_class_tool(self, path):
+        """Load an extra Agent Class markdown into the SHARED class map.
+
+        The runtime counterpart of the venue `/load` command: the class file is
+        re-parsed together with the workspace AgentClass.md and every earlier
+        include, and the shared dict is updated IN PLACE, so the class becomes
+        spawnable immediately (subject to the spawner's Agentset - `ANY` lifts
+        that constraint). Fail-soft: every problem comes back as text, never as
+        an exception inside the ReAct loop.
+        """
+        raw = str(path or '').strip()
+        if not raw:
+            return 'Error: load_class requires a path.'
+        controller = getattr(self, 'access_controller', None)
+        if controller is not None and hasattr(controller, 'validate_path'):
+            try:
+                verdict = controller.validate_path(raw, mode='read')
+            except Exception as exc:
+                return 'Error: access denied for %s (%s)' % (raw, exc)
+            # validate_path returns (allowed, message) - it does not raise.
+            if isinstance(verdict, tuple):
+                allowed, message = verdict[0], (verdict[1] if len(verdict) > 1 else '')
+                if not allowed:
+                    return 'Error: access denied for %s (%s)' % (raw, message)
+            elif verdict is False:
+                return 'Error: access denied for %s' % raw
+        loader = getattr(self, 'yaha_load_classes', None)
+        if loader is None:
+            return 'Error: class loading is not available in this context.'
+        try:
+            report = loader(raw)
+        except Exception as exc:
+            return 'Error: load_class failed: %s' % exc
+        return str(report or '').strip() or 'load_class: done'
 
     def set_event_success(self, summary="", *event_names, **kwargs):
         """Set the named events, then complete the stage (like success_tool).
