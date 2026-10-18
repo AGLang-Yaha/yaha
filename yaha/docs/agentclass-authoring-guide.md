@@ -496,6 +496,38 @@ producer, but two cases are exempt because a binding can supply the name:
 
 A workspace that never mentions `@` therefore behaves exactly as before.
 
+Unrestricted spawning: `Agentset: ANY`
+--------------------------------------
+
+`Agentset` is the spawn whitelist: a class may only spawn classes named there
+(matched by name or short code), plus itself via `Inherited`. The single entry
+`ANY` removes that constraint:
+
+```
+- **Agentset:**
+    - ANY
+```
+
+With `ANY` any agent class that EXISTS at spawn time may be spawned - including
+a class registered at runtime - while every other guard still applies: the class
+must resolve, the recursion-depth limit holds, the child's Toolset must be a
+subset of the parent's, and the spawn tool itself must be in the parent's
+Toolset. `ANY` grants no tools and cannot escalate privileges. Because
+`Agentset` inherits additively, a subclass with `Inherited: All` also inherits
+`ANY`.
+
+Loading a class at runtime: `load_class`
+----------------------------------------
+
+`load_class(path)` is the model-facing counterpart of the venue `/load`
+command. It re-parses the workspace `AgentClass.md` together with every file
+already included, updates the session's shared class map IN PLACE, and returns
+a short report (`added:` / `updated:`). Paths go through the same access
+controller as the file tools. The tool must be listed in the class's
+**Toolset** to be offered; the classes it defines are spawnable immediately,
+which is what makes `Agentset: ANY` useful for dynamically created classes. A
+missing or unparsable file is reported as text, never raised.
+
 Exposing `bind_tool`
 -------------------
 

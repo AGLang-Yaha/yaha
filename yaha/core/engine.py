@@ -162,20 +162,40 @@ class YAHAEngine:
                 return candidate
         return None
 
-    def _class_is_authorized(self, parent_config, target_config):
-        # A child class is authorized when it appears in the parent's Agentset
-        # (matched by name or short code) or is the parent's own class.
-        if parent_config is None or target_config is None:
+    def _agentset_allows(self, parent_config, target_class):
+        """True when `parent_config` may spawn `target_class` (name or short code).
+
+        The Agentset is the ONLY authorization list in the framework, and this
+        method is its single implementation. `ANY` (case-insensitive) disables
+        the membership check entirely: any agent class that exists when the
+        spawn happens may be used, INCLUDING a class registered at runtime via
+        `load_class` or the venue `/load` command. Everything else is still
+        enforced by the caller: the class must resolve, the recursion depth
+        limit and the toolset privilege cap apply unchanged.
+        """
+        if parent_config is None or target_class is None:
             return False
-        if target_config.name == parent_config.name:
+        wanted = str(target_class).strip()
+        names = list(getattr(parent_config, 'agentset', None) or [])
+        if any(str(name).strip().upper() == 'ANY' for name in names):
             return True
-        for name in parent_config.agentset:
-            if name == target_config.name:
-                return True
+        if wanted == parent_config.name:
+            return True
+        if wanted in names:
+            return True
+        for name in names:
             cfg = self.agent_classes.get(name)
-            if cfg and cfg.code == target_config.code:
+            if cfg is not None and cfg.code == wanted:
                 return True
         return False
+
+    def _class_is_authorized(self, parent_config, target_config):
+        # A child class is authorized when it appears in the parent's Agentset
+        # (matched by name or short code), is the parent's own class, or the
+        # parent's Agentset declares ANY (no constraint).
+        if parent_config is None or target_config is None:
+            return False
+        return self._agentset_allows(parent_config, target_config.name)
 
     def _make_agent(self, agent_config, caller_id, recursion_depth):
         # Build a fully wired Agent (engine callbacks + token tracking).
@@ -204,17 +224,7 @@ class YAHAEngine:
             if target_class.lower() == "inherited":
                 target_class = agent_config.name
 
-            authorized = False
-            if target_class in agent_config.agentset:
-                authorized = True
-            else:
-                for name in agent_config.agentset:
-                    cfg = self.agent_classes.get(name)
-                    if cfg and cfg.code == target_class:
-                        authorized = True
-                        break
-
-            if not authorized and target_class != agent_config.name:
+            if not self._agentset_allows(agent_config, target_class):
                 return f"Error: Agent class '{agent_class}' is not authorized for this agent. Authorized: {agent_config.agentset} or 'Inherited'."
 
             return self.run_agent(
@@ -246,16 +256,7 @@ class YAHAEngine:
             if str(target_class).lower() == "inherited":
                 target_class = agent_config.name
 
-            authorized = False
-            if target_class in agent_config.agentset:
-                authorized = True
-            else:
-                for name in agent_config.agentset:
-                    cfg = self.agent_classes.get(name)
-                    if cfg and cfg.code == target_class:
-                        authorized = True
-                        break
-            if not authorized and target_class != agent_config.name:
+            if not self._agentset_allows(agent_config, target_class):
                 return ("Error: Agent class '%s' is not authorized for this agent. "
                         "Authorized: %s or 'Inherited'."
                         % (agent_class, agent_config.agentset))
