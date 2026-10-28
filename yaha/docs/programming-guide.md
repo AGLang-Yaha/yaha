@@ -704,6 +704,27 @@ A class picks its model with `- **Model:** <name>`;
 different classes in one run can use different backends. `yaha --compile`
 warns when a class names a model `Model.md` does not define.
 
+To use a hosted OpenAI-compatible model, paste a block like this into your
+workspace's `.yaha/Model.md` (`--init` only seeds *new* workspaces, so an
+existing one must be edited by hand) and name it from a class:
+
+```markdown
+## doubao_seed_turbo
+- **provider:** bytedance
+- **model:** doubao-seed-2-1-turbo
+- **base_url:** https://ark.cn-beijing.volces.com/api/v3
+- **max_tokens:** 8192
+- **context_size:** 256000
+```
+
+**The model id must be copied verbatim from the vendor console.** Volcano Ark
+ids are hyphenated and usually dated (`doubao-seed-2-1-turbo-260628`), or they
+are a dedicated `ep-...` inference-endpoint id; the dotted marketing spelling
+(`doubao-seed-2.1-turbo`) is rejected with `InvalidEndpointOrModel.NotFound`
+even when the model is activated on the account. When that happens yaha prints a
+hint naming the ids your key can actually see, so the fix is one edit of
+`- **model:**`.
+
 ---
 
 ## 12. CLI reference

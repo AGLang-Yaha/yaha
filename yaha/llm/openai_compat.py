@@ -45,6 +45,46 @@ OPENAI_COMPAT_PROVIDERS = frozenset(_PROVIDER_SPECS)
 # without a `base_url` of its own.
 _FALLBACK_SPEC = ("OPENAI_API_KEY", "https://api.openai.com/v1")
 
+# Ark answers an unknown model or endpoint with HTTP 404 and this code; the
+# same permanent configuration slip is what a bogus model name produces on
+# any OpenAI-compatible host. Transient failures carry none of the markers.
+_MODEL_NOT_FOUND_MARKERS = (
+    "InvalidEndpointOrModel",
+    "does not exist",
+    "model_not_found",
+)
+
+# Vendor-specific spelling of a model id, quoted verbatim in the hint.
+_ID_FORM_NOTES = {
+    "bytedance": (
+        "Ark ids are hyphenated and usually carry a date, for example "
+        "doubao-seed-2-1-turbo-260628, or they are a dedicated ep-... "
+        "endpoint id; a dotted version such as 2.1 never matches."),
+    "kimi": (
+        "Moonshot ids are plain hyphenated names such as kimi-k3 or "
+        "kimi-k3.1-pro."),
+}
+_ID_FORM_NOTES["ark"] = _ID_FORM_NOTES["bytedance"]
+_ID_FORM_NOTES["moonshot"] = _ID_FORM_NOTES["kimi"]
+
+# Never print a whole account catalogue into the TUI.
+_HINT_MODEL_LIMIT = 8
+
+
+def _looks_like_model_not_found(exc):
+    """True when exc says this account has no such model/endpoint."""
+    if getattr(exc, "status_code", None) == 404:
+        return True
+    text = str(exc)
+    return any(marker in text for marker in _MODEL_NOT_FOUND_MARKERS)
+
+
+def _model_family_prefix(model):
+    """First two dash segments, so doubao-seed-2.1-x matches doubao-seed*."""
+    parts = [part for part in str(model or "").replace(".", "-").split("-") if part]
+    return "-".join(parts[:2])
+
+
 
 class OpenAICompatProvider(LLMProvider):
     """Chat via any OpenAI-compatible endpoint (Ark/Doubao, Kimi/Moonshot)."""
@@ -65,6 +105,51 @@ class OpenAICompatProvider(LLMProvider):
                                  max_retries=0, timeout=_REQUEST_TIMEOUT)
         else:
             self.client = None
+
+    def _discovered_model_ids(self):
+        """Ids this API key can see, narrowed to the configured family."""
+        family = _model_family_prefix(self.config.model)
+        try:
+            listing = self.client.models.list()
+        except Exception:
+            return []
+        ids = []
+        for item in getattr(listing, "data", None) or []:
+            model_id = getattr(item, "id", None)
+            if model_id:
+                ids.append(str(model_id))
+        if family:
+            narrowed = [model_id for model_id in ids if model_id.startswith(family)]
+            if narrowed:
+                return narrowed
+            # A typo usually breaks the version segment too ('kimi-k9'), so fall
+            # back to the vendor root and let the human pick from its family.
+            root = family.split("-")[0]
+            ids = [model_id for model_id in ids if model_id.startswith(root)]
+        return ids
+
+    def _model_not_found_hint(self):
+        """One paragraph of diagnosis for a model-not-found failure."""
+        provider = (self.config.provider or "").strip().lower()
+        parts = ["model %r is not a valid model or endpoint id on this account"
+                 % str(self.config.model or "")]
+        note = _ID_FORM_NOTES.get(provider)
+        if note:
+            parts.append(note)
+        candidates = self._discovered_model_ids()
+        if candidates:
+            shown = candidates[:_HINT_MODEL_LIMIT]
+            listing = ", ".join(shown)
+            more = len(candidates) - len(shown)
+            if more > 0:
+                listing += " (+%d more)" % more
+            parts.append("ids this key can see: " + listing)
+        else:
+            parts.append("list the exact id in the vendor console, or call "
+                         "GET /models on this base URL to see what the key may use")
+        parts.append("then put it in the model field of .yaha/Model.md")
+        return "hint: " + " ".join(parts)
+
 
     def generate(self, messages, temperature=0.1, context_size=128000):
         if not self.client:
@@ -91,8 +176,9 @@ class OpenAICompatProvider(LLMProvider):
                     delta = chunk.choices[0].delta
                     if getattr(delta, "reasoning_content", None):
                         reasoning_parts.append(delta.reasoning_content)
-                    if delta.content:
-                        content_parts.append(delta.content)
+                    delta_content = getattr(delta, "content", None)
+                    if delta_content:
+                        content_parts.append(delta_content)
                 if chunk.usage:
                     usage = {
                         "prompt_tokens": chunk.usage.prompt_tokens,
@@ -110,4 +196,13 @@ class OpenAICompatProvider(LLMProvider):
 
             return content, usage, None
         except Exception as e:
-            return "Error calling %s: %s" % (self.config.provider, str(e)), {}, None
+            message = "Error calling %s: %s" % (self.config.provider, str(e))
+            # A permanent model-not-found 404 is a configuration slip, not a
+            # transient outage: name the fix instead of repeating a vendor dump.
+            # The "Error calling" prefix is load-bearing (agent retry + logging).
+            if _looks_like_model_not_found(e):
+                try:
+                    message += "\n" + self._model_not_found_hint()
+                except Exception:
+                    pass
+            return message, {}, None
