@@ -44,8 +44,15 @@
 - **context_size:** 512000
 
 ## doubao_seed_turbo
+<!--comment-->
+Ark model ids are hyphenated and usually carry a date (for example
+`doubao-seed-2-1-turbo-260628`), or they are a dedicated `ep-...`
+inference-endpoint id; a dotted version such as `2.1` never matches. Copy the
+exact id from the Ark console. An existing workspace must edit its own
+`.yaha/Model.md` by hand - `--init` only seeds new workspaces.
+<!--endcomment-->
 - **provider:** bytedance
-- **model:** doubao-seed-2.1-turbo
+- **model:** doubao-seed-2-1-turbo
 - **base_url:** https://ark.cn-beijing.volces.com/api/v3
 - **max_tokens:** 8192
 - **context_size:** 256000
