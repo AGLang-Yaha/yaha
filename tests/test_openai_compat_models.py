@@ -49,7 +49,8 @@ def test_template_model_md_defines_both_new_models():
     assert doubao.provider == "bytedance"
     # Hyphenated, never the dotted marketing spelling: Ark 404s on dots even
     # when the model is activated (round ark-not-found-hint).
-    assert doubao.model == "doubao-seed-2-1-turbo"
+    # The verified id: Ark build 2026-06-28 of doubao-seed-2.1-turbo.
+    assert doubao.model == "doubao-seed-2-1-turbo-260628"
     assert "." not in doubao.model
     assert doubao.base_url == ARK_BASE_URL
 
@@ -348,5 +349,118 @@ def test_stream_delta_without_content_attribute_is_safe(monkeypatch):
 
 def test_new_source_files_end_with_a_newline():
     for relative in ("yaha/llm/openai_compat.py", "tests/test_openai_compat_models.py"):
-        data = open(os.path.join(REPO_ROOT, relative), "rb").read()
-        assert data.endswith(b"\n"), relative
+        with open(os.path.join(REPO_ROOT, relative), "rb") as handle:
+            assert handle.read().endswith(b"\n"), relative
+
+
+# --- hint robustness (round ark-default-id-and-hardening) -------------------
+
+class _BadItem:
+    """An item whose id property raises, like an odd /models payload."""
+
+    @property
+    def id(self):
+        raise RuntimeError("id exploded")
+
+
+def test_malformed_listing_still_returns_the_static_hint(monkeypatch):
+    # data is not iterable at all: the discovery half must degrade quietly and
+    # the network-free diagnosis must still reach the user.
+    class _OddModels:
+        def __init__(self):
+            self.calls = 0
+
+        def list(self):
+            self.calls += 1
+            return SimpleNamespace(data=5)
+
+    models = _OddModels()
+    prov = _failing_provider(monkeypatch, "bytedance", "doubao-seed-2.1-turbo", models)
+
+    content, _, _ = prov.generate([{"role": "user", "content": "hi"}])
+
+    assert content.startswith("Error calling bytedance:")
+    assert "doubao-seed-2.1-turbo" in content
+    assert "260628" in content
+    assert "ep-" in content
+    assert "Model.md" in content
+    assert "ids this key can see" not in content
+
+
+def test_item_id_property_raising_does_not_silence_the_hint(monkeypatch):
+    class _OneItem:
+        def list(self):
+            return SimpleNamespace(data=[_BadItem()])
+
+    prov = _failing_provider(monkeypatch, "bytedance", "doubao-seed-2.1-turbo", _OneItem())
+
+    content, _, _ = prov.generate([{"role": "user", "content": "hi"}])
+
+    assert "doubao-seed-2.1-turbo" in content
+    assert "Model.md" in content
+
+
+def test_discovery_is_memoised_across_retries(monkeypatch):
+    models = _Models(["doubao-seed-2-1-turbo-260628"])
+    prov = _failing_provider(monkeypatch, "bytedance", "doubao-seed-2.1-turbo", models)
+
+    prov.generate([{"role": "user", "content": "hi"}])
+    prov.generate([{"role": "user", "content": "hi"}])
+
+    # Two failed calls, one catalogue fetch.
+    assert models.calls == 1
+
+
+def test_listing_failure_is_not_cached(monkeypatch):
+    class _FlakyModels:
+        def __init__(self):
+            self.calls = 0
+
+        def list(self):
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("transient")
+            return SimpleNamespace(
+                data=[SimpleNamespace(id="doubao-seed-2-1-turbo-260628")])
+
+    models = _FlakyModels()
+    prov = _failing_provider(monkeypatch, "bytedance", "doubao-seed-2.1-turbo", models)
+
+    first, _, _ = prov.generate([{"role": "user", "content": "hi"}])
+    second, _, _ = prov.generate([{"role": "user", "content": "hi"}])
+
+    assert "ids this key can see" not in first
+    assert "doubao-seed-2-1-turbo-260628" in second
+    assert models.calls == 2
+
+
+def test_marker_tightness_ignores_unrelated_does_not_exist():
+    from yaha.llm.openai_compat import _looks_like_model_not_found
+
+    # A wrong base_url path also says "does not exist" - it is not a bad model.
+    assert not _looks_like_model_not_found(RuntimeError("upstream 500"))
+    assert not _looks_like_model_not_found(
+        RuntimeError("path /api/v3x does not exist"))
+    # The live Ark wording still matches (a model word near the phrase).
+    assert _looks_like_model_not_found(
+        RuntimeError("The model or endpoint doubao-seed-2.1-turbo does not exist."))
+    # Structured signals win regardless of wording.
+    not_found = RuntimeError("nope")
+    not_found.status_code = 404
+    assert _looks_like_model_not_found(not_found)
+
+
+def test_unrelated_error_makes_no_discovery_call(monkeypatch):
+    _drop_keys(monkeypatch)
+    monkeypatch.setenv("BD_API_KEY", "k")
+    prov = OpenAICompatProvider(_cfg("bytedance"))
+    models = _Models(["should-not-be-listed"])
+
+    def wrong_path(**kwargs):
+        raise RuntimeError("path /api/v3x does not exist")
+
+    prov.client = _client(wrong_path, models)
+    content, _, _ = prov.generate([{"role": "user", "content": "hi"}])
+
+    assert models.calls == 0
+    assert "hint:" not in content

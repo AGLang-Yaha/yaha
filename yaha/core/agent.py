@@ -127,6 +127,26 @@ WAIT_TOOL_DESCRIPTION = (
     "is inactive and an error is returned at once.")
 
 
+def _shorten_failure_hint(hint, limit=200):
+    """One short line for the retry warning.
+
+    Providers may append a diagnosis after a vendor error dump (for example
+    the model-not-found hint that names the ids the key can see). Slicing the
+    raw text from the front would spend the whole budget on the dump and hide
+    the guidance, so prefer the last line that starts with "hint:".
+    """
+    text = str(hint or "").strip()
+    if not text:
+        return "API call failed"
+    guidance = [line.strip() for line in text.splitlines()
+                if line.strip().startswith("hint:")]
+    if guidance:
+        text = guidance[-1]
+    if len(text) <= limit:
+        return text
+    return text[:max(limit - 3, 0)].rstrip() + "..."
+
+
 def _wait_result_text(event, seconds=None, timed_out=False):
     """Format the structured tool result appended after a parked wait."""
     if timed_out:
@@ -3846,7 +3866,8 @@ class Agent:
                 self.ui.display_warning(
                     self.config.name,
                     self.agent_id,
-                    f"{last_failure_hint[:200]} Retrying in {wait_time:.1f}s...",
+                    f"{_shorten_failure_hint(last_failure_hint)} Retrying in "
+                    f"{wait_time:.1f}s...",
                 )
                 time.sleep(wait_time)
 

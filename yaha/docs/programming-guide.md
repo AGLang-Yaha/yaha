@@ -711,19 +711,20 @@ existing one must be edited by hand) and name it from a class:
 ```markdown
 ## doubao_seed_turbo
 - **provider:** bytedance
-- **model:** doubao-seed-2-1-turbo
+- **model:** doubao-seed-2-1-turbo-260628
 - **base_url:** https://ark.cn-beijing.volces.com/api/v3
 - **max_tokens:** 8192
 - **context_size:** 256000
 ```
 
 **The model id must be copied verbatim from the vendor console.** Volcano Ark
-ids are hyphenated and usually dated (`doubao-seed-2-1-turbo-260628`), or they
-are a dedicated `ep-...` inference-endpoint id; the dotted marketing spelling
-(`doubao-seed-2.1-turbo`) is rejected with `InvalidEndpointOrModel.NotFound`
-even when the model is activated on the account. When that happens yaha prints a
-hint naming the ids your key can actually see, so the fix is one edit of
-`- **model:**`.
+ids are hyphenated *and* dated: the block above is the 2026-06-28 build of
+`doubao-seed-2.1-turbo`, and a different snapshot has a different suffix. They
+can also be a dedicated `ep-...` inference-endpoint id. The dotted marketing
+spelling alone (`doubao-seed-2.1-turbo`) is rejected with
+`InvalidEndpointOrModel.NotFound` even when the model is activated on the
+account. When that happens yaha prints a hint naming the ids your key can
+actually see, so the fix is one edit of `- **model:**`.
 
 ---
 
