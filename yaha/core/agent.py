@@ -568,15 +568,11 @@ class Agent:
             and (model_cfg.model or "").lower() in _DSML_MODEL_NAMES
         )
         
-        if model_cfg.provider == "gemini":
-            from ..llm.gemini import GeminiProvider
-            self.llm = GeminiProvider(model_cfg)
-        elif model_cfg.provider == "deepseek":
-            from ..llm.deepseek import DeepSeekProvider
-            self.llm = DeepSeekProvider(model_cfg)
-        else:
-            from ..llm.ollama import OllamaProvider
-            self.llm = OllamaProvider(model_cfg)
+        # One factory decides the backend (gemini / deepseek / the generic
+        # OpenAI-compatible adapter for Bytedance and Kimi / Ollama fallback);
+        # see yaha/llm/__init__.py.
+        from ..llm import create_provider
+        self.llm = create_provider(model_cfg)
 
         self.context_size = model_cfg.context_size or 128000
         # Show live context-window usage on every TUI section bar.
