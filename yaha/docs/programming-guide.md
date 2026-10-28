@@ -693,8 +693,14 @@ Each model is a `## name` heading with provider fields:
 - **context_size:** 128000
 ```
 
-Providers shipped: **Gemini**, **DeepSeek** (V4 Flash/Pro/Reasoner), and local
-models via **Ollama**. A class picks its model with `- **Model:** <name>`;
+Providers shipped: **Gemini**, **DeepSeek** (V4 Flash/Pro/Reasoner),
+**Bytedance** Volcano Ark (Doubao Seed) and **Kimi** (**Moonshot**), plus local
+models via **Ollama**. The two hosted-API newcomers are plain OpenAI-compatible
+endpoints, so one generic adapter serves both: they differ only in provider name,
+default host (`ark.cn-beijing.volces.com/api/v3`, `api.moonshot.cn/v1`) and the
+API-key environment variable - `BD_API_KEY` for **Bytedance**, `MOONSHOT_API_KEY`
+for **Kimi**. Either host can be overridden per entry with `- **base_url:**`.
+A class picks its model with `- **Model:** <name>`;
 different classes in one run can use different backends. `yaha --compile`
 warns when a class names a model `Model.md` does not define.
 

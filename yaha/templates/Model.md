@@ -42,3 +42,17 @@
 - **model:** deepseek-flash
 - **max_tokens:** 8192
 - **context_size:** 512000
+
+## doubao_seed_turbo
+- **provider:** bytedance
+- **model:** doubao-seed-2.1-turbo
+- **base_url:** https://ark.cn-beijing.volces.com/api/v3
+- **max_tokens:** 8192
+- **context_size:** 256000
+
+## kimi_k3
+- **provider:** kimi
+- **model:** kimi-k3
+- **base_url:** https://api.moonshot.cn/v1
+- **max_tokens:** 8192
+- **context_size:** 1000000
