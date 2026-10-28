@@ -13,6 +13,7 @@ whose host differs from the default can pin it with ``- **base_url:**`` in
 """
 
 import os
+import re
 
 import httpx
 from openai import OpenAI
@@ -50,9 +51,13 @@ _FALLBACK_SPEC = ("OPENAI_API_KEY", "https://api.openai.com/v1")
 # any OpenAI-compatible host. Transient failures carry none of the markers.
 _MODEL_NOT_FOUND_MARKERS = (
     "InvalidEndpointOrModel",
-    "does not exist",
     "model_not_found",
 )
+
+# Prose fallback for an error that carries no status or code: the word "model"
+# must appear shortly before "does not exist", so a wrong base_url path (whose
+# own message also says "does not exist") is NOT read as a bad model id.
+_MODEL_NOT_FOUND_TEXT_RE = re.compile(r"model.{0,60}does not exist", re.IGNORECASE)
 
 # Vendor-specific spelling of a model id, quoted verbatim in the hint.
 _ID_FORM_NOTES = {
@@ -76,7 +81,9 @@ def _looks_like_model_not_found(exc):
     if getattr(exc, "status_code", None) == 404:
         return True
     text = str(exc)
-    return any(marker in text for marker in _MODEL_NOT_FOUND_MARKERS)
+    if any(marker in text for marker in _MODEL_NOT_FOUND_MARKERS):
+        return True
+    return bool(_MODEL_NOT_FOUND_TEXT_RE.search(text))
 
 
 def _model_family_prefix(model):
@@ -105,27 +112,42 @@ class OpenAICompatProvider(LLMProvider):
                                  max_retries=0, timeout=_REQUEST_TIMEOUT)
         else:
             self.client = None
+        # Memoised family -> candidate ids, so the agent's retries of a
+        # permanent 404 do not refetch the catalogue.
+        self._model_cache = {}
 
     def _discovered_model_ids(self):
-        """Ids this API key can see, narrowed to the configured family."""
+        """Ids this API key can see, narrowed to the configured family.
+
+        Never raises and never caches a failure: the hint's static half must
+        survive a malformed listing, while a transient listing error may still
+        be retried on the next attempt.
+        """
         family = _model_family_prefix(self.config.model)
+        if family in self._model_cache:
+            return self._model_cache[family]
+        ids = []
         try:
             listing = self.client.models.list()
+            # A 200 with an unexpected shape (data not iterable, an id property
+            # raising) must degrade to "no candidates", never to silence, so the
+            # whole body lives inside this guard.
+            for item in getattr(listing, "data", None) or []:
+                model_id = getattr(item, "id", None)
+                if model_id:
+                    ids.append(str(model_id))
         except Exception:
             return []
-        ids = []
-        for item in getattr(listing, "data", None) or []:
-            model_id = getattr(item, "id", None)
-            if model_id:
-                ids.append(str(model_id))
         if family:
             narrowed = [model_id for model_id in ids if model_id.startswith(family)]
             if narrowed:
-                return narrowed
-            # A typo usually breaks the version segment too ('kimi-k9'), so fall
-            # back to the vendor root and let the human pick from its family.
-            root = family.split("-")[0]
-            ids = [model_id for model_id in ids if model_id.startswith(root)]
+                ids = narrowed
+            else:
+                # A typo usually breaks the version segment too ('kimi-k9'), so
+                # fall back to the vendor root and let the human pick from it.
+                root = family.split("-")[0]
+                ids = [model_id for model_id in ids if model_id.startswith(root)]
+        self._model_cache[family] = ids
         return ids
 
     def _model_not_found_hint(self):
