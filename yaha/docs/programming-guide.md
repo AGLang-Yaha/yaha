@@ -747,6 +747,17 @@ actually see, so the fix is one edit of `- **model:**`.
 | `yaha --ide` | Open the workspace as an Obsidian vault (with the bundled YAHA Agents plugin). |
 | `yaha -v`, `-V` | Verbose TUI; print version. |
 
+**stdin and pipelines.** Only a real run ever reads stdin, and only to append a
+piped prompt (`cat task.md | yaha`). Read-only and setup modes (`--compile`,
+`--list`, `--init`, `--upgrade`, `--ide`, `--create_skill`) never touch stdin,
+so `producer | yaha --list agents` cannot block on a pipe whose writer is still
+open. Unattended mode is equally safe: with `--force` and the task already on
+the command line - a positional prompt or `-F/--file` - an inherited
+never-closed stdin is ignored. When that exemption actually discards pending
+piped data, force mode says so on stderr
+(`Note: --force with the task already on the command line ignores piped stdin.`)
+instead of dropping it silently.
+
 ---
 
 ## 13. Security: the Access Control System
