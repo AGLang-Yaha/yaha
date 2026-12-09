@@ -460,6 +460,47 @@ def check_and_trigger_sleep(workspace_dir, engine):
         # Commit changes made by SleepAgent
         commit_memory_changes(workspace_dir, "Automatic memory consolidation (SleepAgent)")
 
+
+# Only the modes that actually reach the stdin gate in main(): the setup modes
+# (--init, --upgrade, --ide, --create_skill) return long before it.
+_NO_PROMPT_MODES = ("compile", "list")
+
+
+def _force_task_on_argv(args):
+    """Unattended invocation that already carries its task on the command line."""
+    return bool(getattr(args, "force", False)) and bool(
+        getattr(args, "prompt", None) or getattr(args, "file", None))
+
+
+def _stdin_pending(stream):
+    """Best-effort non-blocking 'is anything waiting on stdin?' probe.
+
+    Never reads, so it cannot consume or truncate a pipe.  Any platform quirk
+    (Windows pipes, a fake stream without fileno) degrades to False, which only
+    costs the advisory note - never correctness.
+    """
+    try:
+        import select
+        return bool(select.select([stream], [], [], 0)[0])
+    except Exception:
+        return False
+
+
+def _invocation_needs_prompt(args):
+    """True only when this invocation may consume a task prompt from stdin.
+
+    Read-only modes never run an agent, so they must never touch stdin:
+    `producer | yaha --list agents` must not block on a pipe whose writer is
+    still open but silent.  Nor may unattended automation: `--force` with the
+    task already on the command line - a positional prompt or `-F/--file` - can
+    be handed an inherited never-closed stdin by a spawner, and stalling there
+    is the same bug.
+    """
+    if any(getattr(args, name, None) for name in _NO_PROMPT_MODES):
+        return False
+    return not _force_task_on_argv(args)
+
+
 def main():
     parser = argparse.ArgumentParser(description="YAHA - Yet Another HArness")
     parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
@@ -533,13 +574,18 @@ def main():
         upgrade_workspace()
         return
 
-    # Determine task prompt. The check-only mode needs no prompt, so it must not
-    # touch stdin - that also keeps `--compile` usable inside a pipeline.
+    # Determine task prompt. Read-only and setup modes never run an agent, so
+    # they must not touch stdin - that keeps `--list` and `--compile` usable on
+    # the left side of a pipeline (`producer | yaha --list agents`).
     prompt = "\n".join(args.prompt)
-    if not sys.stdin.isatty() and not args.compile:
+    if not sys.stdin.isatty() and _invocation_needs_prompt(args):
         stdin_content = sys.stdin.read().strip()
         if stdin_content:
             prompt = (prompt + "\n" + stdin_content).strip()
+    elif (not sys.stdin.isatty() and _force_task_on_argv(args)
+          and _stdin_pending(sys.stdin)):
+        print("Note: --force with the task already on the command line ignores "
+              "piped stdin.", file=sys.stderr)
     
     if args.file:
         file_path = args.file

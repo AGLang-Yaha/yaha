@@ -496,6 +496,38 @@ producer, but two cases are exempt because a binding can supply the name:
 
 A workspace that never mentions `@` therefore behaves exactly as before.
 
+Unrestricted spawning: `Agentset: ANY`
+--------------------------------------
+
+`Agentset` is the spawn whitelist: a class may only spawn classes named there
+(matched by name or short code), plus itself via `Inherited`. The single entry
+`ANY` removes that constraint:
+
+```
+- **Agentset:**
+    - ANY
+```
+
+With `ANY` any agent class that EXISTS at spawn time may be spawned - including
+a class registered at runtime - while every other guard still applies: the class
+must resolve, the recursion-depth limit holds, the child's Toolset must be a
+subset of the parent's, and the spawn tool itself must be in the parent's
+Toolset. `ANY` grants no tools and cannot escalate privileges. Because
+`Agentset` inherits additively, a subclass with `Inherited: All` also inherits
+`ANY`.
+
+Loading a class at runtime: `load_class`
+----------------------------------------
+
+`load_class(path)` is the model-facing counterpart of the venue `/load`
+command. It re-parses the workspace `AgentClass.md` together with every file
+already included, updates the session's shared class map IN PLACE, and returns
+a short report (`added:` / `updated:`). Paths go through the same access
+controller as the file tools. The tool must be listed in the class's
+**Toolset** to be offered; the classes it defines are spawnable immediately,
+which is what makes `Agentset: ANY` useful for dynamically created classes. A
+missing or unparsable file is reported as text, never raised.
+
 Exposing `bind_tool`
 -------------------
 
@@ -592,3 +624,70 @@ hanging.
 Not in round 1: multi-message streaming beyond explicit sends, a relay process
 for peers that cannot reach an agent directly, TLS/identity/ACLs, protocol v2 and
 endpoint discovery.
+
+Session logs and snap files
+---------------------------
+
+Every agent writes a markdown log under `.yaha/logs/<session>/` (gitignored). The
+session starts on `<Class>-<id>.md`. A context compression (stage Snap, L1 safety
+truncation, L2 cold restart, or `/compress`) ROTATES the active log to a new file
+`<Class>-<id>-snap-1.md`, `-snap-2.md`, ... and the body of that file is the
+post-compression context the agent is now running on. Later turns and tool
+results append to it, so the active log always mirrors the current context
+window. Previous files are frozen for review: they are never written again.
+
+The snap file's YAML frontmatter describes the compression that opened it:
+
+```yaml
+---
+agent_class: Coder
+agent_id: a1b2c3
+snap_index: 2
+snap_label: SNAP          # SNAP | L2 | L1 | L1 (L2 failed) | L1 forced
+previous_log: Coder-a1b2c3-snap-1.md
+rotated_at: 2026-10-17 16:42:11
+stage: Coding
+phase: stage-end
+handler: Compression
+before_tokens: 93240
+after_tokens: 40112
+delta_tokens: 53128
+before_ratio: 0.728
+after_ratio: 0.313
+target_ratio: 0.400
+truncated: 0
+compress_count: 2
+---
+```
+
+Values are YAML-safe (quoted when they contain significant characters), so the
+block can be machine-read. A handler that fails to produce a digest does NOT
+rotate - the context is unchanged - and appends a diagnostic note instead; a
+rotation that cannot be written is reported to the silent recovered-error log
+(`.yaha/logs/<session>/error.log`, `category=snap-log-rotation`) and never breaks
+the run. A new task on the same agent appends a `## New Task` block to the active
+snap log rather than truncating it, so compressed history is never lost. The
+frontmatter `task:` field is the SESSION-OPENING task; each later task is
+recorded in its own `## New Task` body block.
+
+The same files are browsable from the interrupt venue (read-only, no model
+call): `/history logs` lists the base log and every frozen `snap-N` file with
+its label, stage and size, and `/history log <index|base|snap-N>` pages one of
+them. Inside that pager `n`/`p` move by page, `d <line>` shows a line in full,
+`l` returns to the listing, and `f`/`b` walk ACROSS the log files in
+chronological order - so the pre-snap context stays reachable after a
+compression.
+
+
+Waiting mid-stage: `wait_tool`
+------------------------------
+
+`wait_tool(event, timeout)` parks the agent until another agent signals the
+named event, or until `timeout` seconds pass. It is cooperative (peers keep
+running) and returns text - `event '<name>' fired` or `timeout after N s`. The
+tool must be listed in the class's **Toolset**. In a single-agent run nobody can
+signal the event, so it returns immediately with
+`Error: Inactivable event '<name>'` instead of sleeping. A colon inside an event
+name (an endpoint URL, for example) is safe: the status is parsed from the LAST
+colon. `timeout` 0 or omitted means no timeout, and an untimed wait keeps the
+normal multi-agency deadlock semantics.

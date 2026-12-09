@@ -693,10 +693,38 @@ Each model is a `## name` heading with provider fields:
 - **context_size:** 128000
 ```
 
-Providers shipped: **Gemini**, **DeepSeek** (V4 Flash/Pro/Reasoner), and local
-models via **Ollama**. A class picks its model with `- **Model:** <name>`;
+Providers shipped: **Gemini**, **DeepSeek** (V4 Flash/Pro/Reasoner),
+**Bytedance** Volcano Ark (Doubao Seed) and **Kimi** (**Moonshot**), plus local
+models via **Ollama**. The two hosted-API newcomers are plain OpenAI-compatible
+endpoints, so one generic adapter serves both: they differ only in provider name,
+default host (`ark.cn-beijing.volces.com/api/v3`, `api.moonshot.cn/v1`) and the
+API-key environment variable - `BD_API_KEY` for **Bytedance**, `MOONSHOT_API_KEY`
+for **Kimi**. Either host can be overridden per entry with `- **base_url:**`.
+A class picks its model with `- **Model:** <name>`;
 different classes in one run can use different backends. `yaha --compile`
 warns when a class names a model `Model.md` does not define.
+
+To use a hosted OpenAI-compatible model, paste a block like this into your
+workspace's `.yaha/Model.md` (`--init` only seeds *new* workspaces, so an
+existing one must be edited by hand) and name it from a class:
+
+```markdown
+## doubao_seed_turbo
+- **provider:** bytedance
+- **model:** doubao-seed-2-1-turbo-260628
+- **base_url:** https://ark.cn-beijing.volces.com/api/v3
+- **max_tokens:** 8192
+- **context_size:** 256000
+```
+
+**The model id must be copied verbatim from the vendor console.** Volcano Ark
+ids are hyphenated *and* dated: the block above is the 2026-06-28 build of
+`doubao-seed-2.1-turbo`, and a different snapshot has a different suffix. They
+can also be a dedicated `ep-...` inference-endpoint id. The dotted marketing
+spelling alone (`doubao-seed-2.1-turbo`) is rejected with
+`InvalidEndpointOrModel.NotFound` even when the model is activated on the
+account. When that happens yaha prints a hint naming the ids your key can
+actually see, so the fix is one edit of `- **model:**`.
 
 ---
 
@@ -718,6 +746,17 @@ warns when a class names a model `Model.md` does not define.
 | `yaha -y -f -o out.md "task"` | Unattended mode: yes-to-all, force, save the raw answer. Auto-enabled when stdin is not a TTY. |
 | `yaha --ide` | Open the workspace as an Obsidian vault (with the bundled YAHA Agents plugin). |
 | `yaha -v`, `-V` | Verbose TUI; print version. |
+
+**stdin and pipelines.** Only a real run ever reads stdin, and only to append a
+piped prompt (`cat task.md | yaha`). Read-only and setup modes (`--compile`,
+`--list`, `--init`, `--upgrade`, `--ide`, `--create_skill`) never touch stdin,
+so `producer | yaha --list agents` cannot block on a pipe whose writer is still
+open. Unattended mode is equally safe: with `--force` and the task already on
+the command line - a positional prompt or `-F/--file` - an inherited
+never-closed stdin is ignored. When that exemption actually discards pending
+piped data, force mode says so on stderr
+(`Note: --force with the task already on the command line ignores piped stdin.`)
+instead of dropping it silently.
 
 ---
 

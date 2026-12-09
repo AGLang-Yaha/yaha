@@ -34,7 +34,7 @@ YAHA is the open-source runtime for **AGLang**, an agent-oriented language in wh
 - **Reliable by Design**: Malformed model output is validated and retried, stage gates reject unwanted behaviour, and a `Fail Target` routes failures through a recovery path.
 - **Observable**: Per-agent trajectories in `.yaha/logs/`, a structured error log, and an interrupt venue whose `status` dump reports the resolved workspace and log paths.
 - **Autonomous Mode**: Use `-y` (Yes-for-All) and `-f` (Force/Unattended) flags for non-interactive execution.
-- **Multiple LLM Support**: Gemini, DeepSeek (V4 Flash/Pro/Reasoner) and local models via Ollama, selected per class through `Model.md`.
+- **Multiple LLM Support**: Gemini, DeepSeek (V4 Flash/Pro/Reasoner), Bytedance Volcano Ark (Doubao) and Kimi (Moonshot) - the latter two via the `BD_API_KEY` / `MOONSHOT_API_KEY` variables - plus local models via Ollama, selected per class through `Model.md`.
 
 ## 🧰 Companion Tools
 

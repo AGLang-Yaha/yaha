@@ -42,3 +42,24 @@
 - **model:** deepseek-flash
 - **max_tokens:** 8192
 - **context_size:** 512000
+
+## doubao_seed_turbo
+<!--comment-->
+Ark model ids are hyphenated AND dated (the id below is the 2026-06-28 build of
+doubao-seed-2.1-turbo), or they are a dedicated `ep-...` inference-endpoint id;
+a dotted version such as `2.1` never matches. Copy the exact id from the Ark
+console. An existing workspace must edit its own `.yaha/Model.md` by hand -
+`--init` only seeds new workspaces.
+<!--endcomment-->
+- **provider:** bytedance
+- **model:** doubao-seed-2-1-turbo-260628
+- **base_url:** https://ark.cn-beijing.volces.com/api/v3
+- **max_tokens:** 8192
+- **context_size:** 256000
+
+## kimi_k3
+- **provider:** kimi
+- **model:** kimi-k3
+- **base_url:** https://api.moonshot.cn/v1
+- **max_tokens:** 8192
+- **context_size:** 1000000

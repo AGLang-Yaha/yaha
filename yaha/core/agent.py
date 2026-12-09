@@ -16,6 +16,7 @@ from ..tools.async_tools import async_bash_tool, poll_async_tool
 from ..tools.skill_tools import load_skill
 from ..ui.terminal import YAHAUI, ASK_INTERRUPT_SENTINEL
 from . import interrupt_commands as ic
+from . import log_browser
 from .chain import ChainBudget, ChainWalk, StageExit
 from .context_calibration import ContextCalibration
 from .runtime import RuntimeDeadlockError, is_placeholder
@@ -28,6 +29,9 @@ from collections import namedtuple
 # venue selected, `arg` is that command's validated argument, and `text` is the
 # operator steer carried by /resume (None when the operator resumed bare).
 VenueResult = namedtuple('VenueResult', 'status arg text')
+
+# Sentinel returned by wait_tool(): the ReAct loop turns it into a WAIT status.
+_WAIT_SENTINEL = object()
 
 # Strict emergency watermark for context compression: at or above this occupancy the
 # mid-loop safety net compresses REGARDLESS of the stage's Snap policy.
@@ -114,6 +118,46 @@ _OBSERVATION_FIELD_RES = (
 # What the framework itself writes into history, including the compressed form
 # that _truncate_old_tool_results produces; either counts as a real observation.
 _TOOL_RESULT_PREFIXES = ('TOOL RESULT (', 'COMPRESSED TOOL RESULT (')
+
+WAIT_TOOL_DESCRIPTION = (
+    "Wait for a named multi-agent event, optionally with a timeout. Returns a "
+    "structured tool result whose Status is SUCCESS when the event fires or was "
+    "already latched, and TIMEOUT when the timeout elapses; the detail names the "
+    "event (and the seconds waited, on timeout). In a single-agent run the event "
+    "is inactive and an error is returned at once.")
+
+
+def _shorten_failure_hint(hint, limit=200):
+    """One short line for the retry warning.
+
+    Providers may append a diagnosis after a vendor error dump (for example
+    the model-not-found hint that names the ids the key can see). Slicing the
+    raw text from the front would spend the whole budget on the dump and hide
+    the guidance, so prefer the last line that starts with "hint:".
+    """
+    text = str(hint or "").strip()
+    if not text:
+        return "API call failed"
+    guidance = [line.strip() for line in text.splitlines()
+                if line.strip().startswith("hint:")]
+    if guidance:
+        text = guidance[-1]
+    if len(text) <= limit:
+        return text
+    return text[:max(limit - 3, 0)].rstrip() + "..."
+
+
+def _wait_result_text(event, seconds=None, timed_out=False):
+    """Format the structured tool result appended after a parked wait."""
+    if timed_out:
+        return ('TOOL RESULT (wait_tool):' + chr(10) + chr(10)
+                + '- **Status**: TIMEOUT' + chr(10)
+                + '- **Detail**: timed out after %ss waiting for event %r.'
+                % (seconds, event))
+    return ('TOOL RESULT (wait_tool):' + chr(10) + chr(10)
+            + '- **Status**: SUCCESS' + chr(10)
+            + '- **Detail**: event %r fired.' % event)
+
 
 _FABRICATED_OBSERVATION_ERROR = (
     'Malformed response: the reply writes the framework observation envelope '
@@ -508,6 +552,8 @@ class Agent:
                 job_id, registry=self._async_registry(), timeout=timeout),
             "web_fetch_tool": web_fetch_tool,
             "load_skill": lambda name: load_skill(name, session=self.session),
+            "load_class": lambda path: self.load_class_tool(path),
+            "wait_tool": lambda event, timeout=None: self.wait_tool(event, timeout=timeout),
             "yaha_spawn_agent": lambda **kwargs: self.yaha_spawn_agent(**kwargs),
             "google_search_tool": lambda **kwargs: self.google_search_tool(**kwargs),
             "tavily_search_tool": lambda query, max_results=5: tavily_search_tool(query, max_results=max_results),
@@ -542,15 +588,11 @@ class Agent:
             and (model_cfg.model or "").lower() in _DSML_MODEL_NAMES
         )
         
-        if model_cfg.provider == "gemini":
-            from ..llm.gemini import GeminiProvider
-            self.llm = GeminiProvider(model_cfg)
-        elif model_cfg.provider == "deepseek":
-            from ..llm.deepseek import DeepSeekProvider
-            self.llm = DeepSeekProvider(model_cfg)
-        else:
-            from ..llm.ollama import OllamaProvider
-            self.llm = OllamaProvider(model_cfg)
+        # One factory decides the backend (gemini / deepseek / the generic
+        # OpenAI-compatible adapter for Bytedance and Kimi / Ollama fallback);
+        # see yaha/llm/__init__.py.
+        from ..llm import create_provider
+        self.llm = create_provider(model_cfg)
 
         self.context_size = model_cfg.context_size or 128000
         # Show live context-window usage on every TUI section bar.
@@ -617,6 +659,47 @@ class Agent:
 
         # Inject Tool Schemas
         available_tools = [s for s in self.tool_schemas if s["name"] in self.config.toolset]
+        if ('wait_tool' in (self.config.toolset or [])
+                and 'wait_tool' not in [t['name'] for t in available_tools]):
+            available_tools.append({
+                "name": "wait_tool",
+                "description": WAIT_TOOL_DESCRIPTION,
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "event": {"type": "string",
+                                  "description": "Event name to wait for."},
+                        "timeout": {"type": "number",
+                                    "description": "Optional seconds to wait."},
+                    },
+                    "required": ["event"],
+                },
+            })
+        # `load_class` may postdate a workspace's tool-schema.md. A class that
+        # grants it in its Toolset still gets a built-in schema, so the tool is
+        # reachable without regenerating the workspace file.
+        if ('load_class' in (self.config.toolset or [])
+                and 'load_class' not in [t['name'] for t in available_tools]):
+            available_tools.append({
+                "name": "load_class",
+                "description": (
+                    "Dynamically load an Agent Class markdown file into this "
+                    "session's shared class map, so the classes it defines can "
+                    "be spawned (subject to the spawner's Agentset; ANY lifts "
+                    "that constraint)."),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": (
+                                "Path to the Agent Class markdown file "
+                                "(absolute, or relative to the workspace)."),
+                        }
+                    },
+                    "required": ["path"],
+                },
+            })
         # Always add internal tools if they are not in the schema
         if "restart" not in [t["name"] for t in available_tools]:
              available_tools.append({
@@ -772,15 +855,25 @@ class Agent:
 
         # Inject Authorized Sub-Agents
         prompt += "AUTHORIZED SUB-AGENTS:\n"
-        prompt += "You can ONLY spawn sub-agents of the following classes:\n"
-        for agent_name in self.config.agentset:
-            desc = ""
-            if agent_name in self.agent_classes:
-                desc = self.agent_classes[agent_name].description
-            
-            prompt += f"- {agent_name}\n"
-            if desc:
-                prompt += f"  - Description: {desc}\n"
+        agentset = list(self.config.agentset or [])
+        any_class = any(str(name).strip().upper() == 'ANY' for name in agentset)
+        if any_class:
+            prompt += ("- ANY  (no Agentset constraint: any agent class that exists "
+                       "may be spawned, including one loaded at runtime)\n")
+            for agent_name in agentset:
+                if str(agent_name).strip().upper() == 'ANY':
+                    continue
+                prompt += f"- {agent_name}\n"
+        else:
+            prompt += "You can ONLY spawn sub-agents of the following classes:\n"
+            for agent_name in agentset:
+                desc = ""
+                if agent_name in self.agent_classes:
+                    desc = self.agent_classes[agent_name].description
+
+                prompt += f"- {agent_name}\n"
+                if desc:
+                    prompt += f"  - Description: {desc}\n"
                 
         prompt += "- Inherited (spawns a sub-agent of your own class)\n\n"
 
@@ -1096,6 +1189,89 @@ class Agent:
                 except Exception:
                     pass
             self._set_event(name)
+
+    def wait_tool(self, event, timeout=None):
+        """Park until `event` fires or `timeout` seconds elapse (model tool).
+
+        Never blocks the scheduler: the ReAct loop returns a WAIT status and the
+        stage driver parks this agent, so peers keep running. In a single-agent
+        run nobody can signal the event, so it returns immediately with the
+        "Inactivable event" error instead of sleeping. A detached
+        compression handler cannot park at all, so there the call is
+        refused outright.
+        """
+        if getattr(self, '_compressing', False):
+            # A Snap/L2 handler runs detached from every peer stage: nothing
+            # could ever service this wait, and the handler sites treat any
+            # non-DONE status as a failed digest - which would silently skip
+            # the compression.
+            self._pending_wait = None
+            return ('Error: wait_tool is unavailable inside a detached '
+                    'compression handler; compression handlers cannot park. '
+                    'Finish the digest.')
+        name = str(event or '').strip()
+        if not name:
+            return 'Error: wait_tool requires an event name.'
+        if self.runtime is None:
+            return ("Error: Inactivable event '%s': no multi-agency runtime, "
+                    "so no agent can signal it." % name)
+        # A one-shot pulse may have LATCHED before this call (a producer that ran
+        # early). The stage-boundary path consumes it first; do the same here,
+        # otherwise the wait would park on an event that can never fire again.
+        consumer = getattr(self.runtime, 'consume_event', None)
+        if consumer is not None:
+            try:
+                if consumer(name):
+                    return 'event %r fired (already latched).' % name
+            except Exception:
+                pass
+        seconds = None
+        if timeout is not None:
+            try:
+                seconds = float(timeout)
+            except (TypeError, ValueError):
+                return 'Error: wait_tool timeout must be a number of seconds.'
+            if seconds < 0:
+                return 'Error: wait_tool timeout must not be negative.'
+            if seconds == 0:
+                seconds = None
+        self._pending_wait = {'event': name, 'timeout': seconds}
+        return _WAIT_SENTINEL
+
+    def load_class_tool(self, path):
+        """Load an extra Agent Class markdown into the SHARED class map.
+
+        The runtime counterpart of the venue `/load` command: the class file is
+        re-parsed together with the workspace AgentClass.md and every earlier
+        include, and the shared dict is updated IN PLACE, so the class becomes
+        spawnable immediately (subject to the spawner's Agentset - `ANY` lifts
+        that constraint). Fail-soft: every problem comes back as text, never as
+        an exception inside the ReAct loop.
+        """
+        raw = str(path or '').strip()
+        if not raw:
+            return 'Error: load_class requires a path.'
+        controller = getattr(self, 'access_controller', None)
+        if controller is not None and hasattr(controller, 'validate_path'):
+            try:
+                verdict = controller.validate_path(raw, mode='read')
+            except Exception as exc:
+                return 'Error: access denied for %s (%s)' % (raw, exc)
+            # validate_path returns (allowed, message) - it does not raise.
+            if isinstance(verdict, tuple):
+                allowed, message = verdict[0], (verdict[1] if len(verdict) > 1 else '')
+                if not allowed:
+                    return 'Error: access denied for %s (%s)' % (raw, message)
+            elif verdict is False:
+                return 'Error: access denied for %s' % raw
+        loader = getattr(self, 'yaha_load_classes', None)
+        if loader is None:
+            return 'Error: class loading is not available in this context.'
+        try:
+            report = loader(raw)
+        except Exception as exc:
+            return 'Error: load_class failed: %s' % exc
+        return str(report or '').strip() or 'load_class: done'
 
     def set_event_success(self, summary="", *event_names, **kwargs):
         """Set the named events, then complete the stage (like success_tool).
@@ -2047,7 +2223,37 @@ class Agent:
                 self.logger.log_turn(turn, self.history) # Log user prompt immediately
 
                 # _run_react_loop returns (final_response, status, next_turn)
-                final_response, status, turn = self._run_react_loop(turn, stage, prompt)
+                while True:
+                    final_response, status, turn = self._run_react_loop(turn, stage, prompt)
+                    if not str(status).startswith('WAIT:'):
+                        break
+                    tail = str(status)[len('WAIT:'):]
+                    wait_event, _sep, timeout_text = tail.rpartition(':')
+                    try:
+                        wait_seconds = float(timeout_text) if timeout_text else None
+                    except ValueError:
+                        # Fail-soft, but make a malformed tail visible.
+                        wait_seconds = None
+                        try:
+                            self.logger.log_error(
+                                'wait-tool',
+                                'malformed WAIT status tail: %r' % tail)
+                        except Exception:
+                            pass
+                    if wait_seconds:
+                        yield ('wait', wait_event, wait_seconds)
+                    else:
+                        yield ('wait', wait_event)
+                    handle = getattr(self, '_runtime_handle', None)
+                    reason = getattr(handle, 'wait_result', None) if handle is not None else None
+                    if reason == 'timeout':
+                        wait_text = _wait_result_text(
+                            wait_event, wait_seconds, timed_out=True)
+                    else:
+                        wait_text = _wait_result_text(wait_event)
+                    self.history.append({'role': 'user', 'content': wait_text})
+                    self.logger.log_turn(turn, self.history)
+
 
                 # Stage-boundary interrupt poll: drain a pending Esc before the
                 # status routing, so it is serviced against THIS stage's context
@@ -2513,6 +2719,144 @@ class Agent:
         lines.append('nav: n=next page  p=prev page  g <page>  d <idx>=detail  q=quit')
         return (chr(10).join(lines), page, pages)
 
+    # --- venue: on-disk log browsing (read-only) ---------------------------
+
+    def _venue_history_logs(self, agent, label=''):
+        '''List the agent's base + snap-N log files (read-only).'''
+        name, agent_id = self.config.name, self.agent_id
+        files = log_browser.log_files(agent)
+        owner = ('logs of ' + label) if label else 'logs'
+        folder = log_browser.log_dir(agent) or '(unknown folder)'
+        if not files:
+            self.ui.display_warning(
+                name, agent_id,
+                '%s: no log files found in %s' % (owner, folder))
+            return
+        lines = ['%s in %s: %d file(s)' % (owner, folder, len(files))]
+        for pos, entry in enumerate(files, 1):
+            size = entry.get('size')
+            size_text = ('%7.1f KB' % (size / 1024.0)) if size is not None else '     ? KB'
+            lines.append('  [%d] %-4s %s  %s  %s  %s'
+                         % (pos, entry['kind'], entry['name'], size_text,
+                            entry.get('mtime', '-'),
+                            log_browser.summary(entry)))
+        lines.append('open: /history log <index|base|snap-N>   '
+                     '(inside: n p g d f b l q)')
+        self.ui.interrupt_info(name, agent_id, 'Interrupt History Logs',
+                               chr(10).join(lines))
+
+    def _venue_log_browser(self, agent, label, operand):
+        '''Page ONE log file; f/b walk ACROSS the session's snap logs.'''
+        name, agent_id = self.config.name, self.agent_id
+        files = log_browser.log_files(agent)
+        if not files:
+            self.ui.display_warning(
+                name, agent_id,
+                'no log files found for %s' % (label or 'this agent'))
+            return
+        pos = log_browser.resolve(files, operand)
+        if pos is None:
+            if str(operand or '').strip() in ('', 'base', '0'):
+                message = ('No base log; use /history logs to pick a file.')
+            else:
+                message = ("No log file matches '%s'. Use /history logs to "
+                           "list them." % operand)
+            self.ui.display_warning(name, agent_id, message)
+            return
+        page = 1
+        while True:
+            entry = files[pos]
+            text, page, pages = log_browser.render_page(
+                entry, page, log_browser.PAGE_SIZE,
+                position=pos + 1, total_files=len(files))
+            self.ui.interrupt_info(name, agent_id, 'Interrupt History Log', text)
+            raw = self.ui.interrupt_read('history! ')
+            if raw is None:
+                return
+            key = str(raw).strip() or 'n'
+            low = key.lower()
+            if low in ('q', 'quit', 'exit'):
+                return
+            if low == 'f':
+                if pos + 1 >= len(files):
+                    self.ui.display_warning(name, agent_id, 'Already at the newest log file.')
+                else:
+                    pos, page = pos + 1, 1
+                continue
+            if low == 'b':
+                if pos <= 0:
+                    self.ui.display_warning(name, agent_id, 'Already at the oldest log file.')
+                else:
+                    pos, page = pos - 1, 1
+                continue
+            if low == 'l':
+                # Re-read the folder: a snap produced while the pager is open
+                # must become visible (and `f` must see the new end).
+                files = log_browser.log_files(agent)
+                if not files:
+                    self.ui.display_warning(
+                        name, agent_id,
+                        'no log files found for %s' % (label or 'this agent'))
+                    return
+                pos = min(pos, len(files) - 1)
+                page = 1
+                self._venue_history_logs(agent, label)
+                continue
+            verb, _, operand_text = key.partition(' ')
+            verb = verb.lower()
+            operand_text = operand_text.strip()
+            if verb in ('n', 'next', 'p', 'prev', 'previous'):
+                step = 1 if verb in ('n', 'next') else -1
+                if step > 0 and page >= pages:
+                    self.ui.display_warning(name, agent_id, 'Already at the newest page.')
+                elif step < 0 and page <= 1:
+                    self.ui.display_warning(name, agent_id, 'Already at the oldest page.')
+                else:
+                    page += step
+                continue
+            if verb == 'g':
+                try:
+                    target_page = int(operand_text)
+                except (TypeError, ValueError):
+                    self.ui.display_warning(name, agent_id, 'Usage: g <page>')
+                    continue
+                if target_page < 1 or target_page > pages:
+                    self.ui.display_warning(
+                        name, agent_id,
+                        'Page %d is out of range 1..%d.' % (target_page, pages))
+                page = max(1, min(target_page, pages))
+                continue
+            if verb == 'd':
+                try:
+                    line_no = int(operand_text)
+                except (TypeError, ValueError):
+                    self.ui.display_warning(name, agent_id, 'Usage: d <line>')
+                    continue
+                try:
+                    with open(entry['path'], 'r', encoding='utf-8',
+                              errors='replace') as handle:
+                        file_lines = handle.read().splitlines()
+                except Exception as exc:
+                    self.ui.display_warning(
+                        name, agent_id,
+                        'cannot read %s: %s' % (entry['name'], exc))
+                    continue
+                if line_no < 1 or line_no > len(file_lines):
+                    self.ui.display_warning(
+                        name, agent_id,
+                        'No line %d (the file has %d).'
+                        % (line_no, len(file_lines)))
+                    continue
+                self.ui.interrupt_info(
+                    name, agent_id,
+                    'Interrupt History Log [%d]' % line_no,
+                    file_lines[line_no - 1])
+                continue
+            self.ui.display_warning(
+                name, agent_id,
+                "Unknown log key '%s'. Use n, p, g <page>, d <line>, f, b, l, or q."
+                % key)
+
     def _venue_available_ids(self):
         """A short 'available: ...' list for an unknown-ID warning."""
         ids = ['%s/%s' % (self.config.name, self.agent_id)]
@@ -2579,6 +2923,25 @@ class Agent:
         label = ''
         page_size = 10
         tokens = str(arg).split() if arg else []
+        # On-disk logs (base + frozen snap-N): list and page them read-only.
+        if tokens and tokens[0].lower() in ('logs', 'files'):
+            log_target = self
+            log_label = ''
+            if len(tokens) > 1:
+                found = self._venue_find_history_target(tokens[1])
+                if found is None:
+                    self.ui.display_warning(
+                        name, agent_id,
+                        "No agent matches ID '%s'. %s"
+                        % (tokens[1], self._venue_available_ids()))
+                    return
+                log_target, log_label = found
+            self._venue_history_logs(log_target, log_label)
+            return
+        if tokens and tokens[0].lower() in ('log', 'file'):
+            operand = tokens[1] if len(tokens) > 1 else ''
+            self._venue_log_browser(self, '', operand)
+            return
         size_token = None
         if len(tokens) == 1:
             found = self._venue_find_history_target(tokens[0])
@@ -2745,7 +3108,17 @@ class Agent:
             self._usage_is_predicted = True
             note = ('L1 forced truncation: compressed %d tool result(s). '
                     '~%d -> ~%d tokens (est.).' % (truncated, before, after))
-            self.logger.log_compression(note)
+            # The context changed -> rotate to a fresh active log.
+            self.logger.log_compression_restart(
+                self.history, note, label='L1 forced',
+                stage='venue', phase='/compress 1',
+                before_tokens=before, after_tokens=after,
+                delta_tokens=before - after,
+                before_ratio=(f"{before / self.context_size:.3f}"
+                              if self.context_size else None),
+                after_ratio=(f"{after / self.context_size:.3f}"
+                             if self.context_size else None),
+                truncated=truncated, compress_count=self.compress_count)
             self.ui.display_compression(self.config.name, self.agent_id,
                                         before, after, 'L1', self.compress_count)
         return False, self._current_turn
@@ -3262,6 +3635,35 @@ class Agent:
         # Match the loop-top interrupt path, which does not advance the turn.
         return (f"Interrupt: {label} requested.", deferred, turn)
 
+    def _remember_stage_progress(self, stage_name, turn, tools_called,
+                                 stage_turn, claim_bounces):
+        """Snapshot the per-stage loop state so a wait can resume it.
+
+        A wait returns out of `_run_react_loop`; the stage-entry loop then
+        calls it again with the SAME `turn` and the SAME stage dict, so a
+        snapshot keyed on (stage name, turn) identifies exactly that
+        re-entry. Consuming it once keeps it from leaking into a later stage.
+        """
+        self._stage_resume = {
+            'stage': str(stage_name),
+            'turn': turn,
+            'tools_called': set(tools_called or ()),
+            'stage_turn': stage_turn,
+            'claim_bounces': claim_bounces,
+            'peak': self._stage_peak_ratio,
+        }
+
+    def _take_stage_progress(self, stage_name, turn):
+        """Return and CLEAR the snapshot for this (stage, turn), else None."""
+        snapshot = getattr(self, '_stage_resume', None)
+        if not snapshot:
+            return None
+        if (snapshot.get('stage') == str(stage_name)
+                and snapshot.get('turn') == turn):
+            self._stage_resume = None
+            return snapshot
+        return None
+
     def _run_react_loop(self, start_turn, stage, stage_prompt=""):
         """Runs the ReAct turn loop for a single prompt stage."""
         turn = start_turn
@@ -3270,18 +3672,34 @@ class Agent:
         # THIS stage's peak. The guard keeps a detached handler (which runs through
         # this same loop while _compressing is set) from wiping the outer stage's peak.
         if not self._compressing:
-            self._stage_peak_ratio = 0.0
+            # A wait parks the agent and re-enters this loop at the SAME
+            # turn with the SAME stage dict. Restoring the snapshot keeps the
+            # stage Required Tools, its turn count, its bounce budget and its
+            # peak context ratio; without it every wait restarts the stage.
+            resume = self._take_stage_progress(stage_name, start_turn)
+            if resume is None:
+                self._stage_peak_ratio = 0.0
+            else:
+                self._stage_peak_ratio = max(self._stage_peak_ratio,
+                                             resume.get('peak') or 0.0)
             # Remember the stage prompt so a venue /compress can re-inject it.
             self._current_stage_prompt = stage_prompt
+        else:
+            resume = None
         required_tools = set(stage.get("required_tools", []) or [])
         exit_tools = set(stage.get("exit_tools", []) or [])
         allowed_tools = set(stage.get("allowed_tools", []) or [])
         # One definition of the failure target (see _stage_failure_target), so a
         # stage without `Fail Target` cannot default differently per path.
         fail_target = self._stage_failure_target(stage)
-        tools_called = set()
-        stage_turn = 0
-        claim_bounces = 0
+        if resume is not None:
+            tools_called = set(resume.get('tools_called') or ())
+            stage_turn = resume.get('stage_turn') or 0
+            claim_bounces = resume.get('claim_bounces') or 0
+        else:
+            tools_called = set()
+            stage_turn = 0
+            claim_bounces = 0
 
         # If allowed_tools is specified, ensure required and exit tools are callable.
         effective_allowed = None
@@ -3448,7 +3866,8 @@ class Agent:
                 self.ui.display_warning(
                     self.config.name,
                     self.agent_id,
-                    f"{last_failure_hint[:200]} Retrying in {wait_time:.1f}s...",
+                    f"{_shorten_failure_hint(last_failure_hint)} Retrying in "
+                    f"{wait_time:.1f}s...",
                 )
                 time.sleep(wait_time)
 
@@ -3571,7 +3990,14 @@ class Agent:
                     stage, tool_name, args, stage_turn, turn, fail_target,
                     exits_stage=True)
                 if hook_failure is not None:
+                    self._pending_wait = None
                     return self._hook_stage_failure(stage, hook_failure, turn, fail_target)
+                if tool_result is _WAIT_SENTINEL:
+                    request = getattr(self, '_pending_wait', None) or {}
+                    self._pending_wait = None
+                    self._remember_stage_progress(stage_name, turn, tools_called, stage_turn, claim_bounces)
+                    return '', 'WAIT:%s:%s' % (request.get('event', ''),
+                                                  request.get('timeout') or ''), turn
 
                 if hook_ran:
                     tools_called.add(tool_name)
@@ -3654,7 +4080,14 @@ class Agent:
                         stage, tool_name, args, stage_turn, turn, fail_target,
                         exits_stage=True)
                     if hook_failure is not None:
+                        self._pending_wait = None
                         return self._hook_stage_failure(stage, hook_failure, turn, fail_target)
+                    if tool_result is _WAIT_SENTINEL:
+                        request = getattr(self, '_pending_wait', None) or {}
+                        self._pending_wait = None
+                        self._remember_stage_progress(stage_name, turn, tools_called, stage_turn, claim_bounces)
+                        return '', 'WAIT:%s:%s' % (request.get('event', ''),
+                                                      request.get('timeout') or ''), turn
 
                     # An UNBOUND placeholder can never be satisfied, so it is a
                     # STAGE FAILURE (routed through the stage's Fail Target), not
@@ -3739,7 +4172,14 @@ class Agent:
                         stage, tool_name, args, stage_turn, turn, fail_target,
                         exits_stage=False)
                     if hook_failure is not None:
+                        self._pending_wait = None
                         return self._hook_stage_failure(stage, hook_failure, turn, fail_target)
+                    if tool_result is _WAIT_SENTINEL:
+                        request = getattr(self, '_pending_wait', None) or {}
+                        self._pending_wait = None
+                        self._remember_stage_progress(stage_name, turn, tools_called, stage_turn, claim_bounces)
+                        return "", "WAIT:%s:%s" % (request.get('event', ''),
+                                                   request.get('timeout') or ''), turn
 
                     if hook_ran:
                         tools_called.add(tool_name)
@@ -4017,10 +4457,26 @@ class Agent:
             self.history.append({"role": "user", "content": snap_prompt})
             self.logger.log_turn(turn, self.history)
             digest, status, turn = self._run_react_loop(turn + 1, handler_stage, snap_prompt)
+            if str(status).startswith('WAIT:'):
+                # Defence in depth: wait_tool refuses to run here, but if any
+                # tool ever manages to park a handler, say so instead of
+                # blaming the digest. Detached handlers cannot wait.
+                self.history = original_history
+                self.logger.log_compression(
+                    f"Snap handler '{handler_name}' tried to park on "
+                    f"'{str(status)[len('WAIT:'):]}'; detached handlers cannot "
+                    f"wait. Keeping the original history.",
+                    heading=False)
+                return original_turn
             if status != "DONE" or not digest or not digest.strip():
                 # Handler failed/aborted: keep the original conversation intact
-                # rather than losing it.
+                # rather than losing it. The context did NOT change, so the active
+                # log does not rotate - only a diagnostic note is appended.
                 self.history = original_history
+                self.logger.log_compression(
+                    f"Snap handler '{handler_name}' produced no digest after stage "
+                    f"'{stage_name}' (status: {status}); keeping the original history.",
+                    heading=False)
                 return original_turn
 
             # Cold restart: rebuild system prompt so the MEMORY INDEX is
@@ -4037,11 +4493,22 @@ class Agent:
             self._usage_is_predicted = True
             note = (f"Snap handler '{handler_name}' after stage '{stage_name}'. "
                     f"~{before_tokens} -> ~{final_tokens} tokens (est.).")
-            self.logger.log_compression_restart(self.history, note)
+            # ROTATE: the post-snap context becomes the NEW active log, with the
+            # compression metadata in its frontmatter; the previous file is frozen.
+            self.logger.log_compression_restart(
+                self.history, note, label='SNAP',
+                stage=stage_name, phase=phase, handler=handler_name,
+                before_tokens=before_tokens, after_tokens=final_tokens,
+                delta_tokens=before_tokens - final_tokens,
+                before_ratio=f"{ratio:.3f}",
+                after_ratio=f"{self._context_usage_ratio():.3f}",
+                target_ratio=f"{target:.3f}",
+                truncated=0, compress_count=self.compress_count)
             # SNAP MARKER: a compression must be VISIBLE and attributable - record
             # when it happened, in which stage, and which events that stage had
             # already signalled.
-            self.logger.log_compression(self._mark_snap(stage_name, phase))
+            self.logger.log_compression(self._mark_snap(stage_name, phase),
+                                        heading=False)
             self.ui.display_compression(self.config.name, self.agent_id,
                                         before_tokens, final_tokens, "SNAP", self.compress_count)
 
@@ -4054,7 +4521,7 @@ class Agent:
                 warning = (f"Snap handler '{handler_name}' left the context at "
                            f"{reached * 100:.1f}%, above the configured "
                            f"{target * 100:.0f}% target.")
-                self.logger.log_compression(f"{note} {warning}")
+                self.logger.log_compression(f"{note} {warning}", heading=False)
                 self.ui.display_warning(self.config.name, self.agent_id, warning)
             return turn
         finally:
@@ -4143,7 +4610,16 @@ class Agent:
                 self._usage_is_predicted = True
                 note = (f"L1 safety truncation: compressed {truncated} tool result(s). "
                         f"~{before_tokens} -> ~{after_tokens} tokens (est.).")
-                self.logger.log_compression(note)
+                # The context changed -> rotate to a fresh active log.
+                self.logger.log_compression_restart(
+                    self.history, note, label='L1',
+                    stage=(stage or {}).get('name', 'Stage'),
+                    phase='strict-watermark',
+                    before_tokens=before_tokens, after_tokens=after_tokens,
+                    delta_tokens=before_tokens - after_tokens,
+                    before_ratio=f"{ratio:.3f}", after_ratio=f"{after_l1:.3f}",
+                    target_ratio=f"{bar:.3f}", truncated=truncated,
+                    compress_count=self.compress_count)
                 self.ui.display_compression(self.config.name, self.agent_id,
                                             before_tokens, after_tokens, "L1", self.compress_count)
             return False, turn
@@ -4338,6 +4814,14 @@ class Agent:
         self.history.append({"role": "user", "content": reflection_prompt})
         self.logger.log_turn(turn, self.history)
         digest, status, turn = self._run_react_loop(turn + 1, reflection_stage, reflection_prompt)
+        if str(status).startswith('WAIT:'):
+            # See the Snap handler: a detached reflection stage cannot park,
+            # and its wait would never be serviced.
+            self.logger.log_error(
+                'compression',
+                'L2 reflection tried to park on %r; detached handlers cannot '
+                'wait.' % str(status)[len('WAIT:'):])
+            return None, turn
         if status != "DONE" or not digest or not digest.strip():
             return None, turn
         return digest.strip(), turn
@@ -4372,7 +4856,17 @@ class Agent:
                 self._usage_is_predicted = True
                 note = (f"L1 truncation: compressed {compressed_n} tool result(s). "
                         f"~{before_tokens} -> ~{after_l1_tokens} tokens (est.).")
-                self.logger.log_compression(note)
+                # The context changed -> rotate to a fresh active log.
+                self.logger.log_compression_restart(
+                    self.history, note, label='L1',
+                    stage=stage.get('name', 'Stage'), phase='l1-only',
+                    before_tokens=before_tokens, after_tokens=after_l1_tokens,
+                    delta_tokens=before_tokens - after_l1_tokens,
+                    before_ratio=(f"{before_tokens / self.context_size:.3f}"
+                                  if self.context_size else None),
+                    after_ratio=f"{after_l1:.3f}",
+                    target_ratio=f"{target:.3f}", truncated=compressed_n,
+                    compress_count=self.compress_count)
                 self.ui.display_compression(self.config.name, self.agent_id,
                                             before_tokens, after_l1_tokens, "L1", self.compress_count)
                 return False, turn
@@ -4386,7 +4880,21 @@ class Agent:
                 note = (f"L1 truncation: compressed {compressed_n} tool result(s). "
                         f"L2 reflection failed; keeping L1-compressed history "
                         f"(~{before_tokens} -> ~{after_l1_tokens} tokens, est.).")
-                self.logger.log_compression(note)
+                reason = ('Compression stage missing (no summary instructions to '
+                          'reflect with)'
+                          if self._compression_handler() is None
+                          else 'reflection returned no digest')
+                self.logger.log_compression_restart(
+                    self.history, note, label='L1 (L2 failed)',
+                    stage=stage.get('name', 'Stage'), phase='l2-failed',
+                    reason=reason,
+                    before_tokens=before_tokens, after_tokens=after_l1_tokens,
+                    delta_tokens=before_tokens - after_l1_tokens,
+                    before_ratio=f"{before_tokens / self.context_size:.3f}"
+                    if self.context_size else None,
+                    after_ratio=f"{after_l1:.3f}",
+                    target_ratio=f"{target:.3f}", truncated=compressed_n,
+                    compress_count=self.compress_count)
                 self.ui.display_compression(self.config.name, self.agent_id,
                                             before_tokens, after_l1_tokens, "L1 (L2 failed)", self.compress_count)
                 return False, turn
@@ -4405,12 +4913,22 @@ class Agent:
             self._usage_is_predicted = True
             note = (f"L2 reflection + cold restart from stage '{stage.get('name', 'Stage')}'. "
                     f"~{before_tokens} -> ~{final_tokens} tokens (est.).")
-            self.logger.log_compression_restart(self.history, note)
+            # ROTATE: the post-L2 context becomes the new active log.
+            self.logger.log_compression_restart(
+                self.history, note, label='L2',
+                stage=stage.get('name', 'Stage'), phase='l2-cold-restart',
+                before_tokens=before_tokens, after_tokens=final_tokens,
+                delta_tokens=before_tokens - final_tokens,
+                before_ratio=f"{before_tokens / self.context_size:.3f}"
+                if self.context_size else None,
+                after_ratio=f"{self._context_usage_ratio():.3f}",
+                target_ratio=f"{target:.3f}", truncated=compressed_n,
+                compress_count=self.compress_count)
             # SNAP MARKER: the L1/L2 cold restart is a compression too, so mark it
             # with the same visible attribution as the handler Snap path.
             self.logger.log_compression(
                 self._mark_snap(stage.get('name', 'Stage'), 'l2-cold-restart',
-                                history=False))
+                                history=False), heading=False)
             self.ui.display_compression(self.config.name, self.agent_id,
                                         before_tokens, final_tokens, "L2", self.compress_count)
             return True, turn
