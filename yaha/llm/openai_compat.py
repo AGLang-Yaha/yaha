@@ -15,9 +15,9 @@ whose host differs from the default can pin it with ``- **base_url:**`` in
 import os
 import re
 
-import httpx
 from openai import OpenAI
 
+from ._sdk_http import request_timeout
 from .base import LLMProvider
 
 # Same explicit request timeouts as the DeepSeek provider: the OpenAI SDK
@@ -25,7 +25,7 @@ from .base import LLMProvider
 # ten minutes per attempt. With streaming the read timeout applies per socket
 # read (per chunk), so a model that keeps emitting tokens never trips it while
 # a dead connection fails fast enough for yaha's own retry loop to take over.
-_REQUEST_TIMEOUT = httpx.Timeout(connect=10.0, read=120.0, write=60.0, pool=10.0)
+_REQUEST_TIMEOUT = request_timeout()
 
 # provider name -> (API-key environment variable, default base URL).
 # Both spellings of each vendor are accepted so a Model.md entry may say either

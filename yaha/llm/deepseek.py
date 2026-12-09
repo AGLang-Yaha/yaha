@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: 2026 TAN Kun
 
 from openai import OpenAI
-import httpx
 import os
+from ._sdk_http import request_timeout
 from .base import LLMProvider
 
 # Explicit request timeouts. The OpenAI SDK default is a 600s read: a
@@ -12,7 +12,7 @@ from .base import LLMProvider
 # With streaming the read timeout applies per socket read (per chunk), so a
 # model that keeps emitting tokens never trips it; a dead connection raises
 # within two minutes and yaha's own retry machinery takes over.
-_REQUEST_TIMEOUT = httpx.Timeout(connect=10.0, read=120.0, write=60.0, pool=10.0)
+_REQUEST_TIMEOUT = request_timeout()
 
 
 class DeepSeekProvider(LLMProvider):
