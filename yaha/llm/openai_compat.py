@@ -35,7 +35,16 @@ _PROVIDER_SPECS = {
     "ark": ("BD_API_KEY", "https://ark.cn-beijing.volces.com/api/v3"),
     "kimi": ("MOONSHOT_API_KEY", "https://api.moonshot.cn/v1"),
     "moonshot": ("MOONSHOT_API_KEY", "https://api.moonshot.cn/v1"),
+    "llamacpp": ("LLAMACPP_API_KEY", "http://127.0.0.1:8080/v1"),
+    "llama.cpp": ("LLAMACPP_API_KEY", "http://127.0.0.1:8080/v1"),
 }
+
+# Local servers that happily serve WITHOUT authentication. A missing key is
+# NORMAL here (a stock llama-server has no auth), so the SDK gets a placeholder:
+# the OpenAI SDK rejects an empty api_key, and llama-server ignores the value.
+# Every hosted vendor stays key-required - see the constructor below.
+_KEYLESS_PROVIDERS = frozenset({"llamacpp", "llama.cpp"})
+_KEYLESS_PLACEHOLDER = "local-no-key"
 
 # Provider names this module can serve (kept in sync with _PROVIDER_SPECS; the
 # factory in yaha/llm/__init__.py mirrors the set so it can route without
@@ -104,6 +113,10 @@ class OpenAICompatProvider(LLMProvider):
         self.api_key_env = env_var
         self.base_url = (model_config.base_url or default_base_url).strip()
         api_key = os.environ.get(env_var)
+        if not api_key and provider in _KEYLESS_PROVIDERS:
+            # A local llama-server has no auth; the SDK still insists on a
+            # non-empty string, and the server ignores whatever we send.
+            api_key = _KEYLESS_PLACEHOLDER
         if api_key:
             # max_retries=0: yaha's own retry loop (with backoff and user
             # wait/break) handles failures; SDK-level retries would retry
