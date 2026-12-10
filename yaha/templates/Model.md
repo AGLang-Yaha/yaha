@@ -63,3 +63,23 @@ console. An existing workspace must edit its own `.yaha/Model.md` by hand -
 - **base_url:** https://api.moonshot.cn/v1
 - **max_tokens:** 8192
 - **context_size:** 1000000
+
+## llamacpp_local
+<!--comment-->
+A model served locally by llama.cpp's own HTTP server. Start it first:
+
+    llama-server -m /path/to/your-model.gguf
+
+It listens on 127.0.0.1:8080 by default (add `--host 0.0.0.0` if yaha runs in a
+container or on another machine) and needs NO API key - `LLAMACPP_API_KEY` is
+only for a reverse proxy that adds its own auth. The `model:` value must match
+what the server reports - check `curl http://127.0.0.1:8080/v1/models` - or the
+`--alias` you launched it with; a `.gguf` file path is usually NOT the id. The
+context window is whatever the server was started with (`-c`), so
+`context_size:` here is only a display hint for yaha.
+<!--endcomment-->
+- **provider:** llamacpp
+- **model:** local-model
+- **base_url:** http://127.0.0.1:8080/v1
+- **max_tokens:** 4096
+- **context_size:** 32768

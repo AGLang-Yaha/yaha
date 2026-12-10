@@ -13,7 +13,8 @@ a backend class on its own module.
 # Ark/Doubao, Kimi/Moonshot). Mirrored here - import-free on purpose - so
 # routing never drags the OpenAI SDK in when another backend is selected; a
 # test asserts this set matches the adapter's own table.
-OPENAI_COMPAT_PROVIDERS = frozenset({"bytedance", "ark", "kimi", "moonshot"})
+OPENAI_COMPAT_PROVIDERS = frozenset({"bytedance", "ark", "kimi", "moonshot",
+                                       "llamacpp", "llama.cpp"})
 
 
 def create_provider(model_config):

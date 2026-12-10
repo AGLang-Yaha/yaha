@@ -695,8 +695,9 @@ Each model is a `## name` heading with provider fields:
 
 Providers shipped: **Gemini**, **DeepSeek** (V4 Flash/Pro/Reasoner),
 **Bytedance** Volcano Ark (Doubao Seed) and **Kimi** (**Moonshot**), plus local
-models via **Ollama**. The two hosted-API newcomers are plain OpenAI-compatible
-endpoints, so one generic adapter serves both: they differ only in provider name,
+models via **Ollama** and via **llama.cpp** (`llama-server`). The two
+hosted-API newcomers are plain OpenAI-compatible endpoints, so one generic
+adapter serves both: they differ only in provider name,
 default host (`ark.cn-beijing.volces.com/api/v3`, `api.moonshot.cn/v1`) and the
 API-key environment variable - `BD_API_KEY` for **Bytedance**, `MOONSHOT_API_KEY`
 for **Kimi**. Either host can be overridden per entry with `- **base_url:**`.
@@ -725,6 +726,32 @@ spelling alone (`doubao-seed-2.1-turbo`) is rejected with
 `InvalidEndpointOrModel.NotFound` even when the model is activated on the
 account. When that happens yaha prints a hint naming the ids your key can
 actually see, so the fix is one edit of `- **model:**`.
+
+To use a **local llama.cpp** model, run llama.cpp's own server and point a
+registry entry at it - it speaks the same OpenAI protocol, so the same adapter
+serves it, and it needs no API key:
+
+    llama-server -m /path/to/your-model.gguf --port 8080
+
+```markdown
+## llamacpp_local
+- **provider:** llamacpp
+- **model:** local-model
+- **base_url:** http://127.0.0.1:8080/v1
+- **max_tokens:** 4096
+- **context_size:** 32768
+```
+
+`llama-server` listens on `127.0.0.1:8080` by default; add `--host 0.0.0.0` when
+yaha runs in a container or on another machine, and override `- **base_url:**`
+to match. Either spelling, `llamacpp` or `llama.cpp`, is accepted. **No API key
+is required** - unlike the hosted vendors above, a missing `LLAMACPP_API_KEY` is
+not an error; the variable only matters for a reverse proxy that adds its own
+auth. The `model:` value must match what
+`curl http://127.0.0.1:8080/v1/models` reports, or the `--alias` the server was
+launched with - a `.gguf` file path is usually **not** the id. The context
+window is whatever the server was started with (`-c`), so `context_size:` here
+is only yaha's display hint.
 
 ---
 
