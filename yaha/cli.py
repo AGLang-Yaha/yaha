@@ -465,6 +465,18 @@ def check_and_trigger_sleep(workspace_dir, engine):
 # (--init, --upgrade, --ide, --create_skill) return long before it.
 _NO_PROMPT_MODES = ("compile", "list")
 
+# A missing task instruction is no longer an error.  Multi-round agents are the
+# norm now: the interaction is driven interactively (the agent's own ask_user
+# stage, or the prompt the operator types next), so a command-line task is
+# often absent - and a stale one recorded in memory is worse than none at all.
+# A bare `yaha` therefore starts from this greeting and waits for real work.
+DEFAULT_TASK_INSTRUCTION = "No initial instruction, treating as a general greeting."
+
+# Neutral label for the memory/ext commit made by a defaulted (greeting) run:
+# the prompt doubles as the commit message there, and "no initial instruction"
+# says more about the session than the greeting text does.
+DEFAULT_COMMIT_LABEL = "Interactive session (no initial instruction)"
+
 
 def _force_task_on_argv(args):
     """Unattended invocation that already carries its task on the command line."""
@@ -473,15 +485,26 @@ def _force_task_on_argv(args):
 
 
 def _stdin_pending(stream):
-    """Best-effort non-blocking 'is anything waiting on stdin?' probe.
+    """Best-effort non-blocking 'is there DATA waiting on stdin?' probe.
 
-    Never reads, so it cannot consume or truncate a pipe.  Any platform quirk
-    (Windows pipes, a fake stream without fileno) degrades to False, which only
-    costs the advisory note - never correctness.
+    Never reads, so it cannot consume or truncate a pipe.  Counts the bytes the
+    kernel has actually queued: `select()` answers 'would a read block?', which
+    is ALSO true at EOF, so a closed-but-empty pipe and /dev/null used to
+    announce a dropped pipe that never existed.  Where the kernel cannot answer
+    (no fcntl/termios, or a device that refuses FIONREAD) stay SILENT - a
+    select fallback would resurrect exactly that false positive, and the note is
+    advisory: suppressing it can never change behaviour.
     """
     try:
-        import select
-        return bool(select.select([stream], [], [], 0)[0])
+        import fcntl
+        import struct
+        import termios
+    except ImportError:
+        return False
+    try:
+        queued = fcntl.ioctl(stream.fileno(), termios.FIONREAD,
+                             struct.pack("i", 0))
+        return struct.unpack("i", queued)[0] > 0
     except Exception:
         return False
 
@@ -720,10 +743,16 @@ def main():
         else requested_class
     )
 
-    if not prompt:
-        print("Error: No task prompt provided.")
-        parser.print_help()
-        sys.exit(1)
+    # Missing task is the NORM for interactive multi-round agents, not an error:
+    # fall back to the default greeting instruction and carry on.  A
+    # whitespace-only prompt (a stray `yaha "   "`) counts as missing too.
+    # This sits AFTER the class resolution above, so an unknown agent class is
+    # still reported instead of being masked by a greeting run.
+    prompt_is_default = not prompt.strip()
+    if prompt_is_default:
+        prompt = DEFAULT_TASK_INSTRUCTION
+        print("Note: no task prompt provided; starting with the default "
+              "greeting instruction.", file=sys.stderr)
 
     result = engine.run_agent(agent_class, prompt)
     
@@ -734,9 +763,11 @@ def main():
         except Exception as e:
             print(f"Warning: Could not save output to {args.output}: {e}")
     
-    # Commit any changes in memory or ext folders
-    commit_memory_changes(".", prompt)
-    commit_ext_changes(".", prompt)
+    # Commit any changes in memory or ext folders.  A defaulted (greeting) run
+    # must not title the memory history with a task nobody gave.
+    commit_label = DEFAULT_COMMIT_LABEL if prompt_is_default else prompt
+    commit_memory_changes(".", commit_label)
+    commit_ext_changes(".", commit_label)
     
     # Check for automatic sleep trigger
     check_and_trigger_sleep(".", engine)
