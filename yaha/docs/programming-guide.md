@@ -761,6 +761,7 @@ is only yaha's display hint.
 |---|---|
 | `yaha "task"` | Run the default agent (workspace-named class, else `BaseAgent`). Stdin is appended when piped. |
 | `yaha -a Cda "task"` | Run a specific class by name or 3-letter code. |
+| `yaha` (no task) | Interactive start: no error. Injects "No initial instruction, treating as a general greeting." and lets a multi-round agent ask for the real instruction. |
 | `yaha -F spec.md "task"` | Append a file's contents to the prompt. |
 | `yaha -w /path "task"` | Use (creating if needed) another workspace. |
 | `yaha -I extra.md ...` | Load extra class files for this run (repeatable). |
@@ -784,6 +785,14 @@ never-closed stdin is ignored. When that exemption actually discards pending
 piped data, force mode says so on stderr
 (`Note: --force with the task already on the command line ignores piped stdin.`)
 instead of dropping it silently.
+
+**No task is not an error.** A bare `yaha` (or `yaha -a ChatAgent`) with no
+positional prompt, no `-F` file and nothing piped starts from the default
+instruction `No initial instruction, treating as a general greeting.`, prints a
+one-line note on stderr, and lets the agent collect the real instruction
+interactively.  That is the expected shape for multi-round agents; the memory
+commit for such a run is labelled `Interactive session (no initial instruction)`
+rather than the greeting text.
 
 ---
 
