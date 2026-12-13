@@ -38,7 +38,7 @@ of the stage text at load time, so they cannot leak into a stage prompt.
             print(yaha.agent.agent_class.short_name)
             ```
     - **pretool:**
-        - bash: printf '%s\n' "$YAHA_TOOL" >> /tmp/tool.log
+        - bash: printf '%s\n' "$YAHA_TOOL" >> "${TMPDIR:-.}/yaha-tool.log"
     - **posttool:**
         - python (capture):
             ```

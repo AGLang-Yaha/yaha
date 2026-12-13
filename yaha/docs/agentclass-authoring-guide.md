@@ -153,7 +153,7 @@ the stage text at load time, so it never reaches the model.
                 print(yaha.agent.agent_class.short_name)
                 ```
         - **pretool:**
-            - bash: printf '%s\n' "$YAHA_TOOL" >> /tmp/tool.log
+            - bash: printf '%s\n' "$YAHA_TOOL" >> "${TMPDIR:-.}/yaha-tool.log"
         - **posttool:**
             - python (capture):
                 ```

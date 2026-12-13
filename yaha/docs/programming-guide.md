@@ -559,7 +559,7 @@ Hooks attach code to stage boundaries. They are ordinary stage properties
     - **preenter:**
         - bash (capture): echo "entering Coding at $(date)"
     - pretool:
-        - bash: printf '%s\n' "$YAHA_TOOL" >> /tmp/tool.log
+        - bash: printf '%s\n' "$YAHA_TOOL" >> "${TMPDIR:-.}/yaha-tool.log"
     - posttool:
         - python (capture):
             ```
@@ -810,6 +810,30 @@ rather than the greeting text.
 - **Hooks are trusted code** (§9) — they deliberately run outside the
   sandbox.
 
+**Temp files: `$TMPDIR` yes, `/tmp` no.** Two independent layers, both pointing
+away from shared `/tmp`. The *file tools* (`read_file`/`write_file`) accept only
+paths inside the workspace root plus the entries of
+`~/.yaha/security/fs_whitelist.md`; anything else is refused with
+`Access Denied: Path ... is outside the authorized workspace root`. The *shell*
+(`bash_tool`) is wrapped in a sandbox-exec profile that denies `file-write*`
+everywhere except the workspace root, the per-user temp dir `$TMPDIR` (on macOS
+`/private/var/folders/.../T`) and the same whitelist. The shared `/tmp`
+(`/private/tmp`) is **deliberately not writable**: it is a world-writable
+namespace with predictable names, i.e. a symlink-race and collision hazard
+between agents. Shell reads from `/tmp` still work; file-tool reads do not. So
+use `$TMPDIR`, or a path inside the workspace.
+
+If you really want shared `/tmp`, opt in per user with one line in
+`~/.yaha/security/fs_whitelist.md`:
+
+```
+/tmp
+```
+
+Entries are `realpath`'d, so `/tmp` becomes `/private/tmp` and re-opens both
+layers for that user only. Nothing in the code changes — which is exactly why
+the default stays closed.
+
 ---
 
 ## 14. Observability and debugging
@@ -889,7 +913,7 @@ tools, a Fail Target, a conditional jump, and a Final Answer stage.
 Run it:
 
 ```bash
-yaha --compile && yaha -a Dft "triage /tmp/round-3.patch"
+yaha --compile && yaha -a Dft "triage ./round-3.patch"
 ```
 
 From here the natural next steps are: give it a `Snap` policy for long diffs,
